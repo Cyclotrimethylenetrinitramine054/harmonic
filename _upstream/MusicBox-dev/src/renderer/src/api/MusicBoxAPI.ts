@@ -29,6 +29,9 @@ function normalizeRadioPath(filePath: string): string {
     return filePath.replace(/\//g, '\\').toLowerCase();
 }
 
+/** 同一次切歌在引擎回调与 API 主动 emit 之间可能相隔几十到几百毫秒，窗口内视为同一次 */
+const TRACK_CHANGED_DEDUPE_MS = 1200;
+
 export class MusicBoxAPI extends EventEmitter {
     isInitialized: boolean;
     private readonly playbackRuntimeState: PlaybackRuntimeState;
@@ -48,6 +51,9 @@ export class MusicBoxAPI extends EventEmitter {
     private radioQueueBuilding = false;
     private radioApplying = false;
     private radioContinuationPending = false;
+    /** trackChanged 去重：引擎回调 + API 主动 emit 会对同一次切歌各发一次 */
+    private lastTrackChangedKey: string | null = null;
+    private lastTrackChangedAt = 0;
     private radioExploreTimer: ReturnType<typeof setTimeout> | null = null;
     private radioReorderTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -133,6 +139,41 @@ export class MusicBoxAPI extends EventEmitter {
         this.audioEngine = await this.audioEngineAdapter.initializeWebAudio();
     }
 
+    /**
+
+     * 发射 trackChanged，但对「同一 filePath + 短时间窗口」的重复事件幂等。
+
+     *
+
+     * 引擎的 onTrackChanged 回调与 loadTrack/nextTrack/previousTrack 里的主动 emit
+
+     * 会针对同一次切歌各发一次。UI 更新是幂等的，但订阅方把 trackChanged 当作
+
+     * 「播放了一次」来计数（统计页 / 最近播放），重复事件会记成两次播放。
+
+     */
+
+    private emitTrackChangedOnce(track: Track | null): void {
+
+        const key = track?.filePath ? normalizeRadioPath(String(track.filePath)) : '';
+
+        const now = Date.now();
+
+        if (key && key === this.lastTrackChangedKey && now - this.lastTrackChangedAt < TRACK_CHANGED_DEDUPE_MS) {
+
+            return;
+
+        }
+
+        this.lastTrackChangedKey = key;
+
+        this.lastTrackChangedAt = now;
+
+        super.emit('trackChanged', track);
+
+    }
+
+
     setupEventListeners(): void {
         // 音频引擎事件监听
         const audioEngine = this.audioEngine;
@@ -149,7 +190,7 @@ export class MusicBoxAPI extends EventEmitter {
                     this.emit('trackIndexChanged', this.currentIndex);
                 }
 
-                this.emit('trackChanged', this.currentTrack);
+                this.emitTrackChangedOnce(this.currentTrack);
                 await this.syncToDesktopLyrics('track', this.currentTrack);
                 this.saveCurrentPlaybackState();
 
@@ -188,7 +229,7 @@ export class MusicBoxAPI extends EventEmitter {
             audioGateway.onTrackChanged((track) => {
                 if (!this.audioEngine) {
                     this.currentTrack = track;
-                    this.emit('trackChanged', track);
+                    this.emitTrackChangedOnce(track);
                 }
             });
 
@@ -259,7 +300,7 @@ export class MusicBoxAPI extends EventEmitter {
 
                     await this.playbackStateSynchronizer.syncFromEngine({position: 0});
 
-                    this.emit('trackChanged', this.currentTrack);
+                    this.emitTrackChangedOnce(this.currentTrack);
                     this.emit('durationChanged', this.duration);
                     this.publishPositionChanged(0, 'commit');
 
@@ -288,7 +329,7 @@ export class MusicBoxAPI extends EventEmitter {
                 this.duration = await audioGateway.getDuration();
                 this.position = 0;
 
-                this.emit('trackChanged', this.currentTrack);
+                this.emitTrackChangedOnce(this.currentTrack);
                 this.emit('durationChanged', this.duration);
                 this.publishPositionChanged(0, 'commit');
 
@@ -650,7 +691,7 @@ export class MusicBoxAPI extends EventEmitter {
                     // 由于回调中会检查索引是否变化，这里的emit不会导致重复的trackIndexChanged
                     // 但trackChanged会重复触发，这是可以接受的（UI更新是幂等的）
                     this.emit('trackIndexChanged', this.currentIndex);
-                    this.emit('trackChanged', this.currentTrack);
+                    this.emitTrackChangedOnce(this.currentTrack);
                     this.emit('durationChanged', this.duration);
                     this.publishPositionChanged(0, 'commit');
                     this.emit('playbackStateChanged', this.isPlaying ? 'playing' : 'paused');
@@ -664,7 +705,7 @@ export class MusicBoxAPI extends EventEmitter {
             this.currentIndex = nextIndex;
             this.currentTrack = nextTrack;
             this.emit('trackIndexChanged', this.currentIndex);
-            this.emit('trackChanged', this.currentTrack);
+            this.emitTrackChangedOnce(this.currentTrack);
 
             // 释放切换锁
             this._trackSwitchLock = false;
@@ -717,7 +758,7 @@ export class MusicBoxAPI extends EventEmitter {
                     await this.playbackStateSynchronizer.syncFromEngine({position: 0});
 
                     this.emit('trackIndexChanged', this.currentIndex);
-                    this.emit('trackChanged', this.currentTrack);
+                    this.emitTrackChangedOnce(this.currentTrack);
                     this.emit('durationChanged', this.duration);
                     this.publishPositionChanged(0, 'commit');
                     this.emit('playbackStateChanged', this.isPlaying ? 'playing' : 'paused');
@@ -731,7 +772,7 @@ export class MusicBoxAPI extends EventEmitter {
             this.currentIndex = prevIndex;
             this.currentTrack = prevTrack;
             this.emit('trackIndexChanged', this.currentIndex);
-            this.emit('trackChanged', this.currentTrack);
+            this.emitTrackChangedOnce(this.currentTrack);
 
             // 释放切换锁
             this._trackSwitchLock = false;
