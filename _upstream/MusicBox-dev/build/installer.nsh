@@ -1,4 +1,4 @@
-﻿; MusicBox 自定义 NSIS 片段（electron-builder 通过 nsis.include 加载）
+; MusicBox 自定义 NSIS 片段（electron-builder 通过 nsis.include 加载）
 ;
 ; 做三件事：
 ;   1. 校验「选择安装位置」页给出的目录是否可写，不可写就回退默认位置（不让安装半路失败）
@@ -21,8 +21,23 @@
 !define MBCERT_THUMBPRINT "7862487C79F646A5004413D76F64F45A0735557B"
 !define MBCERT_FILE "MusicBox-Local-Build.cer"
 
-; 卸载/升级前把用户数据与分析运行时暂存到这里（与安装目录同在 %LOCALAPPDATA%，同卷 Rename 是瞬时的、不复制数据）
-!define MB_PRESERVE "$LOCALAPPDATA\HARMONIC-preserve"
+; 卸载/升级前把用户数据与分析运行时暂存到**与安装目录同卷**的位置。
+;
+; 为什么不能用 $LOCALAPPDATA：NSIS 的 Rename 底层是 MoveFile，跨卷会直接失败。
+; 用户把程序装到 E:\HARMONIC 时，暂存在 C:\Users\...\AppData\Local 就是跨卷，
+; 升级会报「无法暂存用户数据」并中止（这不是"程序占用"）。
+; 做法：优先用安装目录的父目录（同卷、瞬时 Rename），父目录不可写再退回 LOCALAPPDATA。
+!define MB_PRESERVE_NAME "HARMONIC-preserve"
+
+!macro MBResolvePreserve OUTVAR
+  StrCpy ${OUTVAR} "$INSTDIR\..\${MB_PRESERVE_NAME}"
+  ClearErrors
+  CreateDirectory "${OUTVAR}"
+  ${If} ${Errors}
+    StrCpy ${OUTVAR} "$LOCALAPPDATA\${MB_PRESERVE_NAME}"
+    CreateDirectory "${OUTVAR}"
+  ${EndIf}
+!macroend
 
 
 ; ---------------------------------------------------------------
@@ -101,18 +116,25 @@ FunctionEnd
 !macro customInstall
   ; 升级/重装：把上次卸载前暂存的用户数据与分析运行时搬回原位。
   ; 顺序很重要——必须在调用 setup-analysis-runtime.ps1 之前，它才会「复用已有 Python」而不是重新装一遍。
-  ${If} ${FileExists} "${MB_PRESERVE}\MusicBoxData\*.*"
-  ${AndIfNot} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
-    DetailPrint "MusicBox: restoring user data (MusicBoxData)"
-    Rename "${MB_PRESERVE}\MusicBoxData" "$INSTDIR\MusicBoxData"
+  !insertmacro MBResolvePreserve $R9
+  ; 兼容旧版本：旧版暂存目录固定在 LOCALAPPDATA，若那边有数据而新位置没有，优先用旧的
+  ${If} ${FileExists} "$LOCALAPPDATA\${MB_PRESERVE_NAME}\MusicBoxData\*.*"
+  ${AndIfNot} ${FileExists} "$R9\MusicBoxData\*.*"
+    StrCpy $R9 "$LOCALAPPDATA\${MB_PRESERVE_NAME}"
   ${EndIf}
 
-  ${If} ${FileExists} "${MB_PRESERVE}\runtime\*.*"
+  ${If} ${FileExists} "$R9\MusicBoxData\*.*"
+  ${AndIfNot} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
+    DetailPrint "MusicBox: restoring user data (MusicBoxData)"
+    Rename "$R9\MusicBoxData" "$INSTDIR\MusicBoxData"
+  ${EndIf}
+
+  ${If} ${FileExists} "$R9\runtime\*.*"
   ${AndIfNot} ${FileExists} "$INSTDIR\runtime\*.*"
     DetailPrint "MusicBox: restoring analysis runtime (runtime)"
-    Rename "${MB_PRESERVE}\runtime" "$INSTDIR\runtime"
+    Rename "$R9\runtime" "$INSTDIR\runtime"
   ${EndIf}
-  RMDir "${MB_PRESERVE}"
+  RMDir "$R9"
 
   ${If} ${FileExists} "$INSTDIR\resources\${MBCERT_FILE}"
     DetailPrint "MusicBox: trusting code signing certificate (current user, TrustedPublisher)"
@@ -150,13 +172,14 @@ FunctionEnd
   ;    把用户数据和分析运行时搬出去 ──
   ; 我们的便携布局是 $INSTDIR\MusicBoxData（曲库/标签/分析库/模型）与 $INSTDIR\runtime（1.2 GB Python 环境）。
   ; 不搬走的话：升级一次 = 曲库全丢 + Python 环境 3.8 万文件全部重装（这也是升级慢的主因之一）。
-  CreateDirectory "${MB_PRESERVE}"
+  ; 暂存目录必须与 $INSTDIR 同卷，否则 Rename 跨卷失败（见 MBResolvePreserve）
+  !insertmacro MBResolvePreserve $R9
 
   ${If} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
-    DetailPrint "MusicBox: preserving user data (MusicBoxData)"
-    RMDir /r "${MB_PRESERVE}\MusicBoxData"
+    DetailPrint "MusicBox: preserving user data (MusicBoxData) -> $R9"
+    RMDir /r "$R9\MusicBoxData"
     ClearErrors
-    Rename "$INSTDIR\MusicBoxData" "${MB_PRESERVE}\MusicBoxData"
+    Rename "$INSTDIR\MusicBoxData" "$R9\MusicBoxData"
     ${If} ${Errors}
       MessageBox MB_ICONSTOP|MB_OK "无法暂存用户数据：$\r$\n$INSTDIR\MusicBoxData$\r$\n$\r$\n为避免误删曲库，本次卸载/升级已取消。请确认没有程序占用该目录后重试。"
       Abort
@@ -165,9 +188,9 @@ FunctionEnd
 
   ${If} ${FileExists} "$INSTDIR\runtime\*.*"
     DetailPrint "MusicBox: preserving analysis runtime (runtime)"
-    RMDir /r "${MB_PRESERVE}\runtime"
+    RMDir /r "$R9\runtime"
     ClearErrors
-    Rename "$INSTDIR\runtime" "${MB_PRESERVE}\runtime"
+    Rename "$INSTDIR\runtime" "$R9\runtime"
     ${If} ${Errors}
       DetailPrint "MusicBox: could not preserve runtime, it will be reinstalled"
     ${EndIf}
