@@ -40,15 +40,27 @@ async function toBlobUrl(filePath: string): Promise<string | null> {
     }
 }
 
+/** Windows 路径等价比较：忽略分隔符与大小写 */
+function sameTrackPath(a?: string, b?: string): boolean {
+    const normalize = (value?: string): string => String(value || '').replace(/\//g, '\\').toLowerCase();
+    const left = normalize(a);
+    return Boolean(left) && left === normalize(b);
+}
+
 /** 直接把新封面写进 DOM：底栏大图、歌词页大图、曲库列表所有匹配行 */
 function patchCoverElements(track: Track, blobUrl: string): number {
     let patched = 0;
 
-    for (const selector of ['#track-cover', '#lyrics-cover-image']) {
-        const image = document.querySelector(selector) as HTMLImageElement | null;
-        if (image) {
-            image.src = blobUrl;
-            patched++;
+    // 底栏与歌词页展示的是「当前播放」这首歌：只有当被改的正是它时才能替换，
+    // 否则给任何一首歌换封面都会把播放栏的图改成别人的。
+    const currentTrack = playbackStoreProvider.getState().currentTrack as Track | null;
+    if (currentTrack && sameTrackPath(currentTrack.filePath, track.filePath)) {
+        for (const selector of ['#track-cover', '#lyrics-cover-image']) {
+            const image = document.querySelector(selector) as HTMLImageElement | null;
+            if (image) {
+                image.src = blobUrl;
+                patched++;
+            }
         }
     }
 
