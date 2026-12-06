@@ -202,6 +202,41 @@
         }
     }
 
+    // 页头「分析曲库」入口：沿用 .style-play-all-btn 的细边框按钮语言
+    .style-analyze-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 12px;
+        border: 1px solid rgba(var(--color-primary-rgb), 0.5);
+        border-radius: var(--radius-md);
+        background: transparent;
+        color: var(--color-primary);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background var(--transition-fast), border-color var(--transition-fast);
+
+        svg {
+            width: 14px;
+            height: 14px;
+            fill: currentColor;
+        }
+
+        &:hover {
+            background: rgba(var(--color-primary-rgb), 0.08);
+            border-color: var(--color-primary);
+        }
+
+        &:disabled,
+        &.busy {
+            cursor: progress;
+            opacity: 0.6;
+            pointer-events: none;
+        }
+    }
+
     .style-track-row {
         display: grid;
         grid-template-columns: minmax(0, 1fr) minmax(0, 160px) 72px;

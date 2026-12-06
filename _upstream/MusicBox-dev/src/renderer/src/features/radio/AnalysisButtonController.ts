@@ -49,13 +49,31 @@ function isFixable(state: AnalysisEnvironment['state']): boolean {
     return state === 'missing-packages' || state === 'too-old' || state === 'broken';
 }
 
+// 顶栏图标按钮 + 首页 / 风格页的「分析曲库」按钮共用同一套逻辑
+const ANALYZE_BUTTON_SELECTOR = '#analyze-btn, [data-role="analyze-btn"]';
+
 export function bindAnalysisButton(): void {
     const bind = (): void => {
-        const button = document.getElementById('analyze-btn') as HTMLButtonElement | null;
-        const bridge = resolveBridge();
-        if (!button || !bridge) return;
+        document.querySelectorAll<HTMLButtonElement>(ANALYZE_BUTTON_SELECTOR).forEach((button) => {
+            bindAnalysisButtonElement(button);
+        });
+    };
 
-        let timer: ReturnType<typeof setInterval> | null = null;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bind, {once: true});
+    } else {
+        bind();
+    }
+}
+
+function bindAnalysisButtonElement(button: HTMLButtonElement): void {
+    // 首页 / 风格页每次 render 都会重建 DOM，本函数会被反复调用：用 dataset 守卫避免重复挂监听/轮询
+    if (button.dataset.analysisBound === '1') return;
+    const bridge = resolveBridge();
+    if (!bridge) return;
+    button.dataset.analysisBound = '1';
+
+    let timer: ReturnType<typeof setInterval> | null = null;
         // 长任务进度浮层：准备环境用全屏遮罩，分析曲库用右下角卡片
         const overlay = new ProgressOverlay();
 
@@ -242,11 +260,4 @@ export function bindAnalysisButton(): void {
         }).catch((error: unknown) => {
             console.warn('⚠️ 读取分析状态失败:', error);
         });
-    };
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', bind, {once: true});
-    } else {
-        bind();
-    }
 }

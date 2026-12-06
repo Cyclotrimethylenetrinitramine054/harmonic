@@ -8,6 +8,7 @@
 import {Component} from '@ui/base/Component';
 import {playbackController} from '@/features/playback/PlaybackController';
 import {libraryDataService} from '@/features/library/service/LibraryDataService';
+import {bindAnalysisButton} from '@/features/radio/AnalysisButtonController';
 import type {Track} from '@api/types/track';
 
 interface RadioTrackLike {
@@ -141,6 +142,13 @@ export class StylePage extends Component {
                     <h1 class="page-title">风格分类</h1>
                     <p class="page-subtitle">按音频分析标签归类，共 ${total} 首已分析曲目</p>
                     <span class="style-page-code">${codeLabel} / ${groups.length} STYLES · ${total} TRACKS</span>
+                    <button class="style-analyze-btn" id="analyze-style-btn" data-role="analyze-btn"
+                            title="分析曲库（情绪 / 风格 / BPM）">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M3,10h2v4H3zM7,6h2v12H7zM11,3h2v18h-2zM15,7h2v10h-2zM19,10h2v4h-2z"/>
+                        </svg>
+                        <span>分析曲库</span>
+                    </button>
                     <div class="style-mode-switch">
                         <button class="style-mode-btn ${this.mode === 'style' ? 'active' : ''}" data-mode="style">按风格</button>
                         <button class="style-mode-btn ${this.mode === 'mood' ? 'active' : ''}" data-mode="mood">按情绪</button>
@@ -193,6 +201,9 @@ export class StylePage extends Component {
         this.element.querySelector('[data-role="play-all"]')?.addEventListener('click', () => {
             void this.playGroup('0');
         });
+
+        // render() 会整体重建 innerHTML（切「按风格/按情绪」也走这里）：分析按钮需重新绑定
+        bindAnalysisButton();
     }
 
     private renderTrackList(tracks: RadioTrackLike[]): string {

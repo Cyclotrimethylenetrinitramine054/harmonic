@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 首页组件
  *
  * 结构：一块「工作室台面」式的页头（问候 / 曲库账目 / 操作）+ 一块实时频谱舞台。
@@ -11,6 +11,7 @@ import {libraryPageDataService} from "@/features/library/service/LibraryPageData
 import {playbackUiStateService} from "@/features/playback/service/PlaybackUiStateService";
 import {nativeAudioGateway} from "@/infrastructure/electron";
 import {showToast} from "@utils/index.js";
+import {bindAnalysisButton} from "@/features/radio/AnalysisButtonController";
 import type {Track} from "@api/types/library";
 
 /** 频谱柱数量（与 Rust 侧 getSpectrum() 的 64 段对齐） */
@@ -557,6 +558,13 @@ class HomePage extends Component {
                                 </svg>
                                 <span>添加文件</span>
                             </button>
+                            <button class="home-action" id="analyze-home-btn" data-role="analyze-btn"
+                                    title="分析曲库（情绪 / 风格 / BPM）">
+                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                    <path d="M3,10h2v4H3zM7,6h2v12H7zM11,3h2v18h-2zM15,7h2v10h-2zM19,10h2v4h-2z"/>
+                                </svg>
+                                <span>分析曲库</span>
+                            </button>
                         </div>
                     </div>
                 </header>
@@ -684,6 +692,9 @@ class HomePage extends Component {
                     if (restoreEl) restoreEl.textContent = originalLabel;
                 }
             });
+
+            // 首页每次 render 都会重建 DOM：分析按钮必须重新绑定（控制器内部幂等）
+            bindAnalysisButton();
         }
     }
 }
