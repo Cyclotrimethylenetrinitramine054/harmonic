@@ -175,7 +175,11 @@ export class CoverLookupService {
         try {
             const params = new URLSearchParams();
             if (title) params.append('title', title);
-            if (artist) params.append('artist', artist);
+            // 有标题时不拼艺术家：作者名经常把搜索结果带偏（翻唱、合辑、多版本、同名不同曲），
+
+            // 实测命中率反而更低。艺术家只作为「没有标题」时的兜底（如歌手头像场景）。
+
+            if (!title && artist) params.append('artist', artist);
             if (album) params.append('album', album);
 
             const url = `https://api.lrc.cx/cover?${params.toString()}`;
