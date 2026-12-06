@@ -181,8 +181,12 @@ FunctionEnd
     ClearErrors
     Rename "$INSTDIR\MusicBoxData" "$R9\MusicBoxData"
     ${If} ${Errors}
+      ; 这里不能用 Abort：在自定义卸载宏里 Abort 只中止当前 Section，
+      ; 卸载器进程仍停在消息循环里，父安装器会一直等它退出——
+      ; 用户看到的现象就是「点了确定但安装程序关不掉，必须杀进程」。
       MessageBox MB_ICONSTOP|MB_OK "无法暂存用户数据：$\r$\n$INSTDIR\MusicBoxData$\r$\n$\r$\n为避免误删曲库，本次卸载/升级已取消。请确认没有程序占用该目录后重试。"
-      Abort
+      SetErrorLevel 2
+      Quit
     ${EndIf}
   ${EndIf}
 
