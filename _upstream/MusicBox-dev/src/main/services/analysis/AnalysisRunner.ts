@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 把 Python 分析流水线接进应用主进程。
  *
  * 分析本身仍然是 `analysis/run_analysis.py` + `_tools/export_radio_data.py`，
@@ -523,7 +523,9 @@ export class AnalysisRunner extends EventEmitter {
                 // argparse 参数错误本身也返回 2，会被误读成「曲库为空」。
                 this.exitCode = 0;
                 this.stage = 'empty';
-                this.message = folders.source === 'ok' || folders.source === 'empty'
+                // no-file 是「全新安装、还没添加过音乐文件夹」，不是读取失败：
+                // 之前把它归到失败分支，用户会看到「请检查网络盘是否已连接」这种误导提示。
+                this.message = (folders.source === 'ok' || folders.source === 'empty' || folders.source === 'no-file')
                     ? '还没有可用的音乐文件夹：请先在主页或设置里添加音乐目录，等扫描完成后再次分析'
                     : `音乐文件夹设置读取失败（${folders.settingsFile}），请检查目录是否存在、网络盘是否已连接`;
                 this.pushLine(`ℹ️ ${this.message}`);
