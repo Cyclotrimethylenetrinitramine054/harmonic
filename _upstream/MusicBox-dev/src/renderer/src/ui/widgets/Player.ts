@@ -15,6 +15,13 @@ import {PlayerVolumeController} from "@ui/widgets/player/PlayerVolumeController"
 import type {PlayMode} from "@api/types/playback";
 import type {Track} from "@api/types/track";
 import type {PlayerElements} from "@ui/widgets/player/PlayerElementRegistry";
+import {cacheManager} from "@/shared/cache";
+
+// 收藏（红心）：此前只解析了 DOM 从未绑定监听器，点击完全没有反应。
+// 用 filePath 作主键——fileId 含 mtime/size，文件重新编码后会变，收藏会"丢"。
+const FAVORITES_CACHE_KEY = 'favoriteTrackPaths';
+const LIKE_ICON = 'assets/icons/heart.svg';
+const LIKE_ICON_ACTIVE = 'assets/icons/heart-solid.svg';
 
 interface PlayerUpdateResult {
     status: boolean;
@@ -208,6 +215,12 @@ class Player extends Component {
             this.emit('togglePlaylist');
         });
 
+        // 收藏（红心）
+        this.addEventListenerManaged(this.likeBtn, 'click', () => {
+            this.toggleFavoriteForCurrentTrack();
+        });
+        this.updateLikeButtonState();
+
         this.coverInteractionController.bind();
         this.desktopLyricsButtonController.bind();
 
@@ -223,6 +236,51 @@ class Player extends Component {
 
     async updateTrackInfo(track: Track | null): Promise<void> {
         await this.trackInfoController.updateTrackInfo(track);
+        this.updateLikeButtonState();
+    }
+
+    /** 收藏主键：filePath 是曲目最稳定的身份（fileId 含 mtime/size，会随重新编码变化） */
+    private static getFavoriteKey(track: Track): string {
+        return String(track.filePath || track.fileId || '');
+    }
+
+    private getFavoriteKeys(): string[] {
+        const cached = cacheManager.getLocalCache<string[]>(FAVORITES_CACHE_KEY);
+        return Array.isArray(cached) ? cached : [];
+    }
+
+    private updateLikeButtonState(): void {
+        const track = playbackUiStateService.getCurrentTrack();
+        const key = track ? Player.getFavoriteKey(track) : '';
+        const liked = key ? this.getFavoriteKeys().includes(key) : false;
+
+        const icon = this.likeBtn.querySelector<HTMLImageElement>('.icon');
+        if (icon) {
+            icon.src = liked ? LIKE_ICON_ACTIVE : LIKE_ICON;
+        }
+        this.likeBtn.classList.toggle('liked', liked);
+        this.likeBtn.setAttribute('aria-pressed', liked ? 'true' : 'false');
+        this.likeBtn.title = liked ? '取消收藏' : '收藏';
+    }
+
+    private toggleFavoriteForCurrentTrack(): void {
+        const track = playbackUiStateService.getCurrentTrack();
+        if (!track) {
+            return;
+        }
+
+        const key = Player.getFavoriteKey(track);
+        if (!key) {
+            return;
+        }
+
+        const keys = this.getFavoriteKeys();
+        const nextKeys = keys.includes(key) ? keys.filter((item) => item !== key) : [...keys, key];
+        cacheManager.setLocalCache(FAVORITES_CACHE_KEY, nextKeys);
+
+        this.updateLikeButtonState();
+        // 目前无订阅者；将来收藏页/主进程持久化从这里挂消费方
+        this.emit('favoriteToggled', {track, favorite: nextKeys.includes(key)});
     }
 
     updatePlayButton(): void {
