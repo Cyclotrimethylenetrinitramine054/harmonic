@@ -167,38 +167,47 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; 覆盖式更新：不删整目录，只清代码与随包资源，用户数据与 Python 环境原地保留。
+;
+; 为什么不用默认的 `RMDir /r $INSTDIR`：
+; 用户数据就在 $INSTDIR\MusicBoxData（曲库缓存/标签/模型），整目录删除意味着每次升级都要
+; 先把它 rename 出去、装完再 rename 回来。那条链路长且脆弱（跨卷失败、被占用、失败后卡死），
+; 今天已经踩过两次。改成"只删代码、原地覆盖"之后，升级不再搬数据，也不可能误删曲库。
+;
+; 保留：
+;   $INSTDIR\MusicBoxData  用户数据（配置/曲库缓存/电台快照/分析产物/模型）
+;   $INSTDIR\runtime       随包 Python 环境（约 1.2 GB / 3.8 万文件，setup 脚本会原地复用）
+; 删除：
+;   代码与 Chromium 运行时文件、resources（asar / 分析代码 / ffmpeg / 证书脚本）、locales
+!macro customRemoveFiles
+  DetailPrint "MusicBox: overlay update - removing code only (user data preserved)"
+
+  RMDir /r "$INSTDIR\resources"
+  RMDir /r "$INSTDIR\locales"
+
+  Delete "$INSTDIR\HARMONIC.exe"
+  Delete "$INSTDIR\Uninstall HARMONIC.exe"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\*.pak"
+  Delete "$INSTDIR\*.bin"
+  Delete "$INSTDIR\*.dat"
+  Delete "$INSTDIR\*.json"
+  Delete "$INSTDIR\*.ico"
+
+  ; 显式清单而不是通配 *.txt / *.html：$INSTDIR\portable.txt 是指向自定义数据根的标记文件，
+  ; 删掉它会让升级后的应用跑到另一个数据目录（看起来就像"曲库丢了"）。必须保留。
+  Delete "$INSTDIR\LICENSE.electron.txt"
+  Delete "$INSTDIR\LICENSES.chromium.html"
+  Delete "$INSTDIR\install-env-report.txt"
+
+  ; 只删空目录；MusicBoxData / runtime 还在，所以 $INSTDIR 本身不会被删掉
+  RMDir "$INSTDIR"
+!macroend
+
 !macro customUnInstall
-  ; ── 关键：在 electron-builder 执行 `RMDir /r $INSTDIR`（uninstaller.nsh:187）之前
-  ;    把用户数据和分析运行时搬出去 ──
-  ; 我们的便携布局是 $INSTDIR\MusicBoxData（曲库/标签/分析库/模型）与 $INSTDIR\runtime（1.2 GB Python 环境）。
-  ; 不搬走的话：升级一次 = 曲库全丢 + Python 环境 3.8 万文件全部重装（这也是升级慢的主因之一）。
-  ; 暂存目录必须与 $INSTDIR 同卷，否则 Rename 跨卷失败（见 MBResolvePreserve）
-  !insertmacro MBResolvePreserve $R9
-
-  ${If} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
-    DetailPrint "MusicBox: preserving user data (MusicBoxData) -> $R9"
-    RMDir /r "$R9\MusicBoxData"
-    ClearErrors
-    Rename "$INSTDIR\MusicBoxData" "$R9\MusicBoxData"
-    ${If} ${Errors}
-      ; 这里不能用 Abort：在自定义卸载宏里 Abort 只中止当前 Section，
-      ; 卸载器进程仍停在消息循环里，父安装器会一直等它退出——
-      ; 用户看到的现象就是「点了确定但安装程序关不掉，必须杀进程」。
-      MessageBox MB_ICONSTOP|MB_OK "无法暂存用户数据：$\r$\n$INSTDIR\MusicBoxData$\r$\n$\r$\n为避免误删曲库，本次卸载/升级已取消。请确认没有程序占用该目录后重试。"
-      SetErrorLevel 2
-      Quit
-    ${EndIf}
-  ${EndIf}
-
-  ${If} ${FileExists} "$INSTDIR\runtime\*.*"
-    DetailPrint "MusicBox: preserving analysis runtime (runtime)"
-    RMDir /r "$R9\runtime"
-    ClearErrors
-    Rename "$INSTDIR\runtime" "$R9\runtime"
-    ${If} ${Errors}
-      DetailPrint "MusicBox: could not preserve runtime, it will be reinstalled"
-    ${EndIf}
-  ${EndIf}
+  ; 覆盖式更新下不再暂存/搬移数据：customRemoveFiles 已经只清代码，
+  ; MusicBoxData 会原地保留（卸载同理——宁可留数据，也不冒误删曲库的险）。
+  DetailPrint "MusicBox: user data (MusicBoxData) is kept in $INSTDIR"
 
   DetailPrint "MusicBox: removing code signing certificate from current user store"
   nsExec::ExecToLog 'certutil -user -delstore TrustedPublisher ${MBCERT_THUMBPRINT}'
