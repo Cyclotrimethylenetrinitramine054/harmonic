@@ -1,0 +1,140 @@
+// Track List Styles
+
+// 页内最大宽度：曲目列表不再铺满整个窗口
+#content-area > .track-list,
+#content-area > .track-list-head {
+  max-width: 1180px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.track-list-head {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 260px 64px;
+  gap: 14px;
+  align-items: center;
+  padding: 0 12px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--color-text-secondary);
+
+  &.with-cover {
+    grid-template-columns: 40px 40px minmax(0, 1fr) 260px 64px;
+  }
+
+  .col-duration {
+    text-align: right;
+  }
+}
+
+.track-list {
+  width: 100%;
+}
+
+.track-item {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 260px 64px;
+  gap: 14px;
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  transition: background var(--transition-fast);
+  cursor: pointer;
+  align-items: center;
+  user-select: none;
+
+  // 带封面的布局
+  &.with-cover {
+    grid-template-columns: 40px 40px minmax(0, 1fr) 260px 64px;
+  }
+
+  &:hover {
+    background: var(--color-hover);
+  }
+
+  &.selected {
+    background: var(--color-primary-bg);
+
+    .track-title,
+    .track-artist,
+    .track-album,
+    .track-duration,
+    .track-number {
+      color: var(--color-primary);
+    }
+  }
+
+  &.playing {
+    background: var(--color-primary-bg);
+
+    .track-number {
+      color: var(--color-primary);
+      font-weight: 600;
+    }
+
+    .track-title {
+      color: var(--color-primary);
+    }
+  }
+}
+
+.track-number {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+// 歌曲列表封面样式
+.track-cover-container {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.track-item .track-cover {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+  transition: transform var(--transition-fast);
+}
+
+.track-info {
+  min-width: 0;
+
+  .track-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--color-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.45;
+  }
+
+  .track-artist {
+    font-size: 12px;
+    color: var(--color-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.4;
+  }
+}
+
+.track-album {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-duration {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

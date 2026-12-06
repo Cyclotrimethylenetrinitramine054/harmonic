@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music Player · 相似电台原型</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>Music Player</span>
+      <small id="libInfo">加载中…</small>
+    </div>
+
+    <div class="modes" role="tablist" aria-label="播放模式">
+      <button class="mode" data-mode="order">顺序</button>
+      <button class="mode" data-mode="shuffle">随机</button>
+      <button class="mode active" data-mode="radio">相似电台</button>
+    </div>
+
+    <div class="explore" id="exploreBox">
+      <label for="explore">探索度</label>
+      <input id="explore" type="range" min="0" max="1" step="0.01" value="0.35">
+      <output id="exploreVal">0.35</output>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="library">
+      <div class="lib-head">
+        <input id="search" type="search" placeholder="搜索曲名 / 艺术家 / 风格">
+        <span id="libCount" class="muted"></span>
+      </div>
+      <ol id="trackList" class="track-list"></ol>
+    </section>
+
+    <aside class="side">
+      <section class="now">
+        <div class="now-head">
+          <span class="muted">正在播放</span>
+          <span id="modeTag" class="tag">相似电台</span>
+        </div>
+        <h1 id="nowTitle">未选择曲目</h1>
+        <div id="nowMeta" class="muted">从左边列表里点一首开始</div>
+        <div class="progress-wrap">
+          <span id="curTime" class="muted">0:00</span>
+          <input id="progress" type="range" min="0" max="1000" value="0" step="1">
+          <span id="durTime" class="muted">0:00</span>
+        </div>
+        <div class="controls">
+          <button id="prevBtn" title="上一首">⏮</button>
+          <button id="playBtn" class="primary" title="播放/暂停">▶</button>
+          <button id="nextBtn" title="下一首">⏭</button>
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="0.8" title="音量">
+        </div>
+      </section>
+
+      <section class="queue">
+        <div class="queue-head">
+          <span>接下来</span>
+          <small id="queueHint" class="muted"></small>
+        </div>
+        <ol id="queueList" class="queue-list"></ol>
+      </section>
+
+      <section class="history">
+        <div class="queue-head"><span>最近播放</span></div>
+        <ol id="historyList" class="queue-list compact"></ol>
+      </section>
+    </aside>
+  </main>
+</div>
+
+<audio id="audio" preload="auto"></audio>
+<script src="library.data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

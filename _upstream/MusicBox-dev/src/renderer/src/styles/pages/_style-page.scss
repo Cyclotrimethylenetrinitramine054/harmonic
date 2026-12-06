@@ -1,0 +1,333 @@
+// 风格分类页（StylePage）
+//
+// 说明：本轮把风格分类页的样式从 `pages/_library-pages.scss` 里拆出来单独维护。
+// `_library-pages.scss` 是历史遗留的大杂烩（94 KB），多处收敛覆盖都在里面，
+// 继续往里追加会和其它页面的覆盖规则互相踩，所以这里新建独立部分。
+//
+// 约定：
+// - 本文件的规则在 main.scss 中**靠后**引入，同权重下会覆盖 _library-pages.scss 里的旧规则；
+//   确实需要压过 `!important` 时再显式提高特异性（`.style-page.xxx`）或加 `!important`，并写注释说明原因。
+// - 颜色/圆角/间距一律用 theme/_tokens.scss 的 CSS 变量，禁止硬编码色值。
+// - 扁平化：不要渐变、不要发光 box-shadow、不要 emoji 装饰，1px 细边框 + token 底色。
+//
+// 覆盖说明：页面原先的样式是 StylePage.ts 里 `ensureStyles()` 运行时注入的 <style>，
+// 那个 <style> 追加在 <head> 末尾、权重与本文相同且更靠后，会压掉本文的所有规则，
+// 因此已从 TS 中移除，样式统一收归本文件（详见交付说明）。
+
+.style-page {
+    height: 100%;
+    padding: 24px 32px 48px;
+    overflow-y: auto;
+    box-sizing: border-box;
+    color: var(--color-text);
+
+    // 内容区限宽居中（与 settings / 星河页一致的 1180 栅格）
+    .style-page-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        min-width: 0;
+    }
+
+    // ---------- 统一页头 ----------
+    .style-page-header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin: 0 0 18px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid var(--color-border);
+
+        .page-title {
+            margin: 0;
+            font-size: 20px;
+            font-weight: 600;
+            line-height: 1.2;
+            letter-spacing: -0.01em;
+            color: var(--color-text);
+        }
+
+        // 全局已隐藏 .page-subtitle，这里再声明一次，防止页头 flex 让隐藏失效
+        .page-subtitle {
+            display: none;
+        }
+
+        // 右侧小号大写 Latin 标签（GENRES / N STYLES · N TRACKS）
+        .style-page-code {
+            margin-left: auto;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            font-variant-numeric: tabular-nums;
+            color: var(--color-text-secondary);
+            white-space: nowrap;
+        }
+    }
+
+    // ---------- 视角切换（风格 / 情绪）----------
+    .style-mode-switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        border: 1px solid var(--color-border);
+        border-radius: var(--border-radius-md);
+        background: transparent;
+    }
+
+    .style-mode-btn {
+        padding: 5px 12px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-md);
+        background: transparent;
+        color: var(--color-text-secondary);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+
+        &:hover {
+            background: var(--color-hover);
+            color: var(--color-text);
+        }
+
+        // 选中态：主色文字 + 极淡主色底，不做整块实心高亮
+        &.active {
+            background: rgba(var(--color-primary-rgb), 0.08);
+            border-color: rgba(var(--color-primary-rgb), 0.35);
+            color: var(--color-primary);
+        }
+    }
+
+    // ---------- 分类卡片网格 ----------
+    .style-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+        gap: 10px;
+        min-width: 0;
+    }
+
+    .style-card {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+        padding: 12px 14px;
+        border: 1px solid var(--color-border);
+        border-radius: var(--border-radius-md);
+        background: var(--color-secondary-bg);
+        cursor: pointer;
+        transition: background var(--transition-fast), border-color var(--transition-fast);
+
+        // hover 只做极淡底色 + 边框变色，不位移、不发光
+        &:hover {
+            background: rgba(var(--color-primary-rgb), 0.04);
+            border-color: rgba(var(--color-primary-rgb), 0.45);
+        }
+
+        // 选中态：1px 主色边框 + 1px 主色内描边 = 视觉 2px 描边（不改 border 宽度，避免卡片跳动）
+        &.active {
+            background: rgba(var(--color-primary-rgb), 0.07);
+            border-color: var(--color-primary);
+            box-shadow: inset 0 0 0 1px var(--color-primary);
+        }
+    }
+
+    .style-card-name {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--color-text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .style-card-count {
+        flex: none;
+        font-size: 12px;
+        color: var(--color-text-secondary);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+
+    // ---------- 曲目列表 ----------
+    .style-track-list {
+        margin-top: 18px;
+        min-width: 0;
+    }
+
+    .style-group-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 4px;
+        padding: 0 2px 8px;
+        border-bottom: 1px solid var(--color-border);
+    }
+
+    .style-group-title {
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--color-text);
+    }
+
+    .style-group-count {
+        flex: 1;
+        font-size: 12px;
+        color: var(--color-text-secondary);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .style-play-all-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 5px 12px;
+        border: 1px solid rgba(var(--color-primary-rgb), 0.5);
+        border-radius: var(--radius-md);
+        background: transparent;
+        color: var(--color-primary);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background var(--transition-fast), border-color var(--transition-fast);
+
+        &:hover {
+            background: rgba(var(--color-primary-rgb), 0.08);
+            border-color: var(--color-primary);
+        }
+    }
+
+    .style-track-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 160px) 72px;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 10px;
+        border-radius: var(--radius-md);
+        cursor: pointer;
+        transition: background var(--transition-fast);
+
+        &:hover {
+            background: var(--color-hover);
+        }
+    }
+
+    .style-track-title {
+        font-size: 13px;
+        color: var(--color-text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .style-track-artist {
+        font-size: 12px;
+        color: var(--color-text-secondary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .style-track-meta {
+        font-size: 12px;
+        color: var(--color-text-secondary);
+        font-variant-numeric: tabular-nums;
+        text-align: right;
+        white-space: nowrap;
+    }
+
+    // ---------- 空状态 ----------
+    .style-empty {
+        margin-top: 4px;
+        padding: 40px 16px;
+        border: 1px solid var(--color-border);
+        border-radius: var(--border-radius-md);
+        background: var(--color-secondary-bg);
+        text-align: center;
+        font-size: 13px;
+        color: var(--color-text-secondary);
+    }
+}
+
+// ---------- 深色主题：主色叠加在深底上偏暗，单独提一档不透明度 ----------
+[data-theme='dark'] .style-page {
+    .style-card:hover {
+        background: rgba(var(--color-primary-rgb), 0.12);
+    }
+
+    .style-card.active {
+        background: rgba(var(--color-primary-rgb), 0.16);
+    }
+
+    .style-mode-btn.active {
+        background: rgba(var(--color-primary-rgb), 0.22);
+        border-color: rgba(var(--color-primary-rgb), 0.6);
+        // 深色下主色文字对比不足，改用正文色
+        color: var(--color-text);
+    }
+
+    .style-play-all-btn {
+        border-color: rgba(var(--color-primary-rgb), 0.6);
+        // 深色底上 12px 主色小字对比不足，文字改用正文色，主色只留在边框/底色
+        color: var(--color-text);
+
+        &:hover {
+            background: rgba(var(--color-primary-rgb), 0.18);
+        }
+    }
+}
+
+// ---------- 响应式：1200 / 900 / 768 三档递减列数 ----------
+@media (max-width: 1200px) {
+    .style-page {
+        padding: 20px 24px 40px;
+    }
+
+    .style-page .style-grid {
+        grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    }
+}
+
+@media (max-width: 900px) {
+    .style-page {
+        padding: 18px 20px 36px;
+    }
+
+    .style-page .style-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .style-page .style-track-row {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 140px) 64px;
+    }
+}
+
+@media (max-width: 768px) {
+    .style-page .style-page-header {
+        align-items: flex-start;
+        gap: 10px;
+    }
+
+    .style-page .style-page-code {
+        font-size: 10px;
+        letter-spacing: 0.1em;
+    }
+
+    .style-page .style-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .style-page .style-track-row {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    // 窄屏下 BPM 列让位给标题/艺术家，避免横向溢出
+    .style-page .style-track-meta {
+        display: none;
+    }
+}

@@ -1,0 +1,34 @@
+# MusicBox 分析流水线依赖
+#
+# 用途：`PythonEnvironment.preparePythonEnvironment()` 在新机器上创建/修复分析环境时读取本文件。
+# 随包分发位置：`resources\analysis-runtime\requirements-analysis.txt`
+#
+# 为什么用「兼容范围」而不是精确钉版本：
+#   2026-12-04 实测，国内镜像（清华 TUNA）对很新的精确版本常常还没同步，
+#   `numpy==2.5.5` 直接 404，导致一键安装失败。
+#   用范围让 pip 在镜像上挑一个可用的版本，安装成功率高得多；
+#   下面的注释保留了构建机上验证过的精确版本，排障时可对照。
+#
+# 已验证基线（构建机 venv，Python 3.13.15）：
+#   numpy==2.5.5 / scipy==1.18.1 / scikit-learn==1.9.1 / soundfile==0.14.0
+#   librosa==1.0.1 / transformers==5.24.1 / huggingface_hub==2.5.0 / torch==2.15.0+cpu
+#
+# 安装说明（脚本会自动这样做，这里只是文档）：
+#   1) torch 走 CPU 专用索引，避免默认拉到 CUDA 包：
+#        python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+#   2) 其余按下面清单装（默认走清华镜像，失败自动回退 pypi.org）：
+#        python -m pip install -r requirements-analysis.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+#
+# analysis/ 里只 import 了 numpy / torch / transformers / librosa / sklearn / scipy / soundfile，
+# 其余都是它们的传递依赖，不需要显式声明。
+
+numpy>=2.0,<3
+scipy>=1.11,<2
+scikit-learn>=1.3,<2
+soundfile>=0.12,<1
+librosa>=0.10,<2
+transformers>=4.40
+huggingface_hub>=0.23
+
+# torch 单独装（CPU 版），见上面第 1 步
+# torch==2.15.0

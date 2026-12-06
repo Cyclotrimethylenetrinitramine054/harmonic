@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>HARMONIC</title>
+  <desc>谐波级数：等间距、高度按 1/n 衰减的频谱梳。半径/高度关系即 harmonic series。</desc>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2733"/>
+      <stop offset="1" stop-color="#141219"/>
+    </linearGradient>
+    <linearGradient id="base" x1="262" y1="0" x2="786" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffc65c"/>
+      <stop offset="1" stop-color="#e8942b"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 瓦片 -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#ink)"/>
+  <!-- 右上角高光斜切 -->
+  <path d="M640 0 H1024 V384 Z" fill="#ffffff" fill-opacity="0.06"/>
+
+  <!-- 谐波梳：第 n 阶频率是基频的 n 倍，音高固定时能量按 1/n 衰减 -->
+  <g stroke-linecap="round">
+    <line x1="280" y1="280" x2="280" y2="700" stroke="#ffc65c" stroke-width="84"/>
+    <line x1="402" y1="490" x2="402" y2="700" stroke="#ffca6f" stroke-width="77"/>
+    <line x1="524" y1="560" x2="524" y2="700" stroke="#ffce82" stroke-width="70"/>
+    <line x1="646" y1="595" x2="646" y2="700" stroke="#ffd295" stroke-width="63"/>
+    <line x1="768" y1="616" x2="768" y2="700" stroke="#ffd6a8" stroke-width="56"/>
+  </g>
+
+  <!-- 基线：频率轴 -->
+  <line x1="262" y1="728" x2="786" y2="728" stroke="url(#base)" stroke-width="30" stroke-linecap="round"/>
+</svg>

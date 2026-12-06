@@ -1,0 +1,141 @@
+// 最近播放页（RecentPage）
+//
+// 本轮把原来那块「蓝色渐变 Hero + 40px 图标标题 + 18px 副标题」换成统一 `.page-header`，
+// 与风格分类、统计、专辑等页面同一套语言：
+//   - 标题 20px/600，右侧紧跟小号大写 Latin 标签（RECENT / N TRACKS）
+//   - 「播放全部 / 清空历史」从独立一行收进页头右侧，改为描边式扁平按钮
+// 本文件在 main.scss 中晚于 pages/library-pages 引入，同权重即可覆盖那边的旧规则。
+
+.page-content.recent-page {
+  // 与曲目列表等页面一致：内容限宽居中
+  max-width: 1180px;
+  margin-right: auto;
+  margin-left: auto;
+}
+
+// ---------- 页头 ----------
+.recent-page .recent-page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding-bottom: var(--spacing-sm);
+  margin-bottom: var(--spacing-lg);
+  border-bottom: 1px solid var(--color-border);
+
+  .recent-header-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .page-title {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+  }
+
+  .recent-page-code {
+    display: block;
+    margin-top: 6px;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--color-text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+// ---------- 页头右侧动作（覆盖 library-pages 里的实心主色按钮） ----------
+.recent-page .recent-page-header .recent-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+  margin-bottom: 2px;
+
+  .action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--border-radius-sm);
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+
+    .icon {
+      width: 14px;
+      height: 14px;
+      fill: currentColor;
+    }
+
+    &:hover {
+      background: var(--color-hover);
+      color: var(--color-text);
+    }
+
+    // 主操作：淡主色底 + 主色描边，不再用实心大色块
+    &:not(.secondary) {
+      color: var(--color-primary);
+      border-color: rgba(var(--color-primary-rgb), 0.45);
+      background: rgba(var(--color-primary-rgb), 0.06);
+
+      &:hover {
+        background: rgba(var(--color-primary-rgb), 0.12);
+        border-color: var(--color-primary);
+        color: var(--color-primary);
+      }
+    }
+  }
+}
+
+// ---------- 日期分组与曲目行 ----------
+.recent-page .recent-content {
+  .date-group {
+    margin-bottom: var(--spacing-lg);
+  }
+
+  .date-header {
+    margin-bottom: var(--spacing-sm);
+  }
+
+  .date-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .date-count {
+    font-size: 12px;
+    color: var(--color-text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+// ---------- 空态 ----------
+.recent-page .empty-state {
+  border: 1px solid var(--color-border);
+  border-radius: var(--border-radius-md);
+  background: var(--color-secondary-bg);
+  padding: var(--spacing-xl) var(--spacing-lg);
+}
+
+// ---------- 响应式 ----------
+@media (max-width: 900px) {
+  .recent-page .recent-page-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .recent-page .recent-page-header .recent-actions {
+    margin-bottom: 0;
+  }
+}

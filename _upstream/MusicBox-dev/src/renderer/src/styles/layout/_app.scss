@@ -1,0 +1,19 @@
+// Main app layout
+.app {
+  display: grid;
+  grid-template-areas:
+    "navbar navbar"
+    "sidebar main"
+    "player player";
+  // 顶部导航 52px / 底部播放栏 56px，与 _navbar.scss、_player.scss 的高度保持一致
+  grid-template-rows: 52px 1fr 56px;
+  grid-template-columns: 240px 1fr;
+  height: 100vh;
+  overflow: hidden;
+  transition: grid-template-columns var(--transition-normal);
+
+  // 收缩状态
+  &.sidebar-collapsed {
+    grid-template-columns: 64px 1fr;
+  }
+}

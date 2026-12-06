@@ -1,0 +1,252 @@
+/**
+ * 顶栏「分析新歌」按钮的控制器。
+ *
+ * 点击后由主进程起 Python 流水线（analysis/run_analysis.py → export_radio_data.py），
+ * 这里只负责轮询状态、更新按钮与提示，不做任何分析逻辑。
+ *
+ * Python 环境不可用时（缺依赖 / 版本过低 / 解释器损坏），可经确认框走
+ * `analysis:prepare` 自动创建虚拟环境并安装依赖；不能自动修复时把原因写进
+ * 按钮 title，让用户悬停即可看到，而不是「点了没反应」。
+ */
+
+import {showToast} from '@utils/index.js';
+import {appConfirmationService} from '@/features/appShell/service';
+import type {AnalysisEnvironment, AnalysisStatus, AnalysisStage} from './analysisTypes';
+import {ProgressOverlay, PREPARE_STEPS, ANALYZE_STEPS, resolveStepIndex} from './ProgressOverlay';
+
+interface AnalysisRunResult {
+    started: boolean;
+    status: AnalysisStatus;
+}
+
+interface AnalysisBridge {
+    status: () => Promise<AnalysisStatus>;
+    run: () => Promise<AnalysisRunResult>;
+    // 主进程尚未升级时不存在，调用前必须探测
+    prepare?: () => Promise<AnalysisRunResult>;
+}
+
+const POLL_INTERVAL_MS = 2000;
+const DEFAULT_TITLE = '分析新歌（情绪/风格/BPM）';
+
+const STAGE_LABELS: Record<AnalysisStage, string> = {
+    idle: '空闲',
+    analyzing: '分析中',
+    exporting: '导出快照',
+    preparing: '准备分析环境',
+    done: '完成',
+    empty: '曲库为空',
+    error: '出错'
+};
+
+function resolveBridge(): AnalysisBridge | null {
+    const api = (window as unknown as {electronAPI?: {analysis?: AnalysisBridge}}).electronAPI;
+    return api?.analysis ?? null;
+}
+
+/** 环境结论是否属于「装依赖 / 重建环境」就能修好的类型 */
+function isFixable(state: AnalysisEnvironment['state']): boolean {
+    return state === 'missing-packages' || state === 'too-old' || state === 'broken';
+}
+
+export function bindAnalysisButton(): void {
+    const bind = (): void => {
+        const button = document.getElementById('analyze-btn') as HTMLButtonElement | null;
+        const bridge = resolveBridge();
+        if (!button || !bridge) return;
+
+        let timer: ReturnType<typeof setInterval> | null = null;
+        // 长任务进度浮层：准备环境用全屏遮罩，分析曲库用右下角卡片
+        const overlay = new ProgressOverlay();
+
+        const envTitle = (environment: AnalysisEnvironment): string =>
+            `分析新歌（${environment.details || 'Python 分析环境不可用'}）`;
+
+        const finish = (status: AnalysisStatus): void => {
+            overlay.hide();
+            if (timer !== null) {
+                clearInterval(timer);
+                timer = null;
+            }
+            button.disabled = false;
+            button.classList.remove('busy');
+            // 环境不可用且无法自动准备时，保留原因提示，避免悬停又回到默认文案
+            const environment = status.environment;
+            if (environment && status.canPrepare === false && environment.state !== 'ready') {
+                button.title = envTitle(environment);
+            } else {
+                button.title = DEFAULT_TITLE;
+            }
+            if (status.stage === 'done') {
+                showToast(`分析完成：${status.message || '快照已更新'}`, 'success', 2600);
+            } else if (status.stage === 'empty') {
+                // 曲库为空不是故障：给一句能照做的提示，别用红色「分析失败」吓人
+                showToast(status.message || '曲库为空：请先添加音乐文件夹并扫描', 'info', 4200);
+            } else if (status.stage === 'error') {
+                showToast(`分析失败：${status.message || '未知错误'}`, 'error', 4000);
+            }
+        };
+
+        const poll = async (): Promise<void> => {
+            try {
+                const status = await bridge.status();
+                const lastLine = status.log[status.log.length - 1];
+                // 准备环境期间主进程可能短暂报 stage='error'，只有 running/preparing 都结束才算完
+                if (status.preparing) {
+                    button.title = lastLine ? `准备分析环境（${lastLine}）` : '准备分析环境…';
+                    if (lastLine) button.dataset.hint = lastLine;
+                    if (!overlay.visible) {
+                        overlay.show({title: '正在准备分析环境', steps: PREPARE_STEPS, blocking: true});
+                    }
+                    overlay.update(resolveStepIndex(lastLine ?? '', PREPARE_STEPS), status.log);
+                    return;
+                }
+                if (status.running) {
+                    button.title = `分析中（${STAGE_LABELS[status.stage]}）…`;
+                    if (lastLine) button.dataset.hint = lastLine;
+                    if (!overlay.visible) {
+                        overlay.show({title: '正在分析曲库', steps: ANALYZE_STEPS, blocking: false});
+                    }
+                    overlay.update(status.stage === 'exporting' ? 1 : 0, status.log);
+                    return;
+                }
+                finish(status);
+            } catch (error) {
+                console.warn('⚠️ 轮询分析状态失败:', error);
+            }
+        };
+
+        const startPolling = (): void => {
+            button.disabled = true;
+            button.classList.add('busy');
+            if (timer !== null) clearInterval(timer);
+            timer = setInterval(() => {
+                void poll();
+            }, POLL_INTERVAL_MS);
+        };
+
+        /** 弹确认框；dialogs 宿主未就绪时回退到原生 confirm，别让点击静默失败 */
+        const askPrepare = async (environment: AnalysisEnvironment): Promise<boolean> => {
+            const message = `检测到本机 Python 环境不可用：\n${environment.details}\n\n是否自动创建分析环境并安装依赖？\n` +
+                '（约 1–2 GB 磁盘、首次需要联网下载，可能要几分钟）';
+            try {
+                return await appConfirmationService.confirm({
+                    title: '需要准备分析环境',
+                    message,
+                    confirmText: '开始安装',
+                    type: 'warning'
+                });
+            } catch (error) {
+                console.warn('⚠️ 确认框服务不可用，回退到 window.confirm:', error);
+                return window.confirm(message);
+            }
+        };
+
+        const startPrepare = async (): Promise<void> => {
+            if (typeof bridge.prepare !== 'function') {
+                console.warn('⚠️ 主进程缺少 analysis:prepare，无法自动准备分析环境');
+                showToast('当前版本不支持自动准备分析环境，请按提示手动安装 Python 依赖', 'error', 5000);
+                return;
+            }
+            button.disabled = true;
+            button.classList.add('busy');
+            button.title = '准备分析环境…';
+            try {
+                const result = await bridge.prepare();
+                if (!result.started) {
+                    button.disabled = false;
+                    button.classList.remove('busy');
+                    const detail = result.status.environment?.details
+                        || result.status.message
+                        || '无法准备分析环境';
+                    console.warn('⚠️ 准备分析环境未启动:', detail, result.status);
+                    showToast(detail, 'error', 5000);
+                    return;
+                }
+                showToast('开始准备分析环境，首次安装可能需要几分钟…', 'info', 4000);
+                overlay.show({title: '正在准备分析环境', steps: PREPARE_STEPS, blocking: true});
+                startPolling();
+            } catch (error) {
+                button.disabled = false;
+                button.classList.remove('busy');
+                console.error('❌ 准备分析环境失败:', error);
+                showToast('准备分析环境失败，请打开开发者工具看控制台', 'error', 4000);
+            }
+        };
+
+        /** 启动失败：能修就引导用户修，修不了就把原因说清楚 */
+        const handleStartFailure = async (result: AnalysisRunResult): Promise<void> => {
+            const status = result.status;
+            const environment = status.environment;
+            const reason = status.message || '无法启动分析（未找到分析工程目录？）';
+
+            if (!environment) {
+                // 主进程还没升级到带环境探测的版本，保持旧的「直接 toast」
+                console.warn('⚠️ 分析未启动:', reason, status);
+                showToast(reason, 'error', 4000);
+                return;
+            }
+
+            if (isFixable(environment.state) && (status.canPrepare ?? environment.canPrepare)) {
+                console.warn('⚠️ 分析环境不可用，询问是否自动准备:', environment.state, environment.details);
+                const confirmed = await askPrepare(environment);
+                if (confirmed) {
+                    await startPrepare();
+                    return;
+                }
+                console.warn('ℹ️ 用户取消了分析环境准备:', environment.details);
+                showToast(`分析环境未就绪：${environment.details || reason}`, 'info', 4000);
+                return;
+            }
+
+            // not-found / 不能自动准备：details 里已经带了「请先安装 Python 3.13」之类的指引
+            console.warn('⚠️ 分析环境不可用且无法自动准备:', environment.state, environment.details);
+            showToast(environment.details || reason, 'error', 5000);
+        };
+
+        button.addEventListener('click', async () => {
+            if (button.disabled) return;
+            button.disabled = true;
+            button.classList.add('busy');
+            try {
+                const result = await bridge.run();
+                if (!result.started) {
+                    button.disabled = false;
+                    button.classList.remove('busy');
+                    await handleStartFailure(result);
+                    return;
+                }
+                showToast('开始分析新歌…', 'info', 2000);
+                overlay.show({title: '正在分析曲库', steps: ANALYZE_STEPS, blocking: false});
+                startPolling();
+            } catch (error) {
+                button.disabled = false;
+                button.classList.remove('busy');
+                console.error('❌ 启动分析失败:', error);
+                showToast('启动分析失败，请打开开发者工具看控制台', 'error', 4000);
+            }
+        });
+
+        // 页面刷新后如果分析/准备还在跑，按钮要跟着回到「进行中」状态
+        void bridge.status().then((status) => {
+            const environment = status.environment;
+            if (status.running || status.preparing) {
+                startPolling();
+            } else if (environment && status.canPrepare === false && environment.state !== 'ready') {
+                // 不能自动修复：悬停即可看到原因（点击会给同样的 toast）
+                button.title = envTitle(environment);
+            } else if (!status.root) {
+                // 不锁死按钮：点下去会给出明确原因，避免「点了没反应」
+                button.title = '分析新歌（未找到分析工程目录，点击查看原因）';
+            }
+        }).catch((error: unknown) => {
+            console.warn('⚠️ 读取分析状态失败:', error);
+        });
+    };
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bind, {once: true});
+    } else {
+        bind();
+    }
+}

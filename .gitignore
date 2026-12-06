@@ -1,0 +1,72 @@
+# ===== HARMONIC 仓库忽略规则（仓库根 = E:\music-player）=====
+# 仓库根为什么在这里：electron-builder 的 extraResources 用 ../../analysis、../../_tools
+# 引用工程上一级，只有以这个目录为根，构建脚本的相对路径才成立。
+
+# ---------- 构建产物 ----------
+release/
+out/
+torchinductor_*/
+*.log
+*.tmp
+
+# ---------- 依赖 / 工具链 / 大模型（几十 GB，绝不入库）----------
+node_modules/
+**/node_modules/
+.venv/
+_rust/
+_models/
+_spike/
+_backup/
+_upstream/MusicBox-dev/dist/
+_upstream/MusicBox-dev/dist-package/
+_upstream/MusicBox-dev/src/renderer/public/
+_upstream/MusicBox-dev/native/target/
+_upstream/MusicBox-dev.zip
+**/__pycache__/
+*.pyc
+
+# ---------- _tools：只保留脚本与许可证文本 ----------
+# etmp 是本机调试草稿区：一次性探针、构建日志、VM 验收副本，体积约 10 GB，一律不入库。
+# 需要回看这些脚本时它们仍在本地磁盘上，只是不随仓库分发。
+_tools/*
+!/_tools/README.md
+!/_tools/*.py
+!/_tools/*.cjs
+!/_tools/*.mjs
+!/_tools/*.bat
+!/_tools/*.ps1
+!/_tools/requirements-*.txt
+# 开发期一次性探针：保留在仓库里可追溯，但子目录不匹配打包白名单 "*.py"，不会进安装包
+!/_tools/dev/
+!/_tools/dev/*
+!/_tools/ffmpeg/
+_tools/ffmpeg/*
+!/_tools/ffmpeg/README-SOURCE.txt
+!/_tools/ffmpeg/LICENSE.txt
+!/_tools/ffmpeg/COPYING.GPLv3.txt
+!/_tools/ffmpeg/ffmpeg-version.txt
+
+# ---------- 超过 GitHub 单文件 100 MB 的二进制（走 Release 或本地下载）----------
+# ffmpeg.exe 约 133 MB（> GitHub 100 MB 单文件上限），用 _tools/etmp/fetch-ffmpeg-lgpl.bat 获取
+_tools/ffmpeg/ffmpeg.exe
+
+# ---------- 私密 / 用户数据 ----------
+*.pfx
+*.p12
+*.key
+*.cer
+MusicBoxData/
+.imported-from-legacy
+dsh files/
+
+# ---------- 由本机曲库生成的产物：含真实曲目名 / 路径 / embedding，公开仓绝不入库 ----------
+# player 原型的演示数据，由 _tools/build_player_data.py 从 out/ 导出
+player/library.data.js
+# 随包的相似电台只读快照，由 _tools/export_radio_data.py 导出；label-overrides 是手工标注
+_upstream/MusicBox-dev/data/radio/radio.json
+_upstream/MusicBox-dev/data/radio/vectors.f32
+_upstream/MusicBox-dev/data/radio/label-overrides.json
+# ---------- 仅在本地保留、不进入公开仓库的文档 ----------
+/docs/
+/HANDOFF.md
+

@@ -1,0 +1,18 @@
+# P1 验证环境（Python 3.13, E:\Python313, 装到 _pysite）
+# 安装方式：见 _tools\install_env.ps1
+# 不装 CUDA 版 torch：先跑 CPU 通链路，实测速度不够再换 cu 轮子。
+
+# 低层特征（BPM / 调性 / 响度 / 频谱）
+librosa>=1.0
+soundfile>=0.12
+soxr>=1.0
+
+# 数值 / 统计 / 绘图
+numpy>=2.1
+scipy>=1.15
+scikit-learn>=1.6
+matplotlib>=3.10
+
+# 语义模型推理
+torch>=2.5
+transformers>=4.45

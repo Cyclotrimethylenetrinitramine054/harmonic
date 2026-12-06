@@ -1,0 +1,181 @@
+﻿; MusicBox 自定义 NSIS 片段（electron-builder 通过 nsis.include 加载）
+;
+; 做三件事：
+;   1. 校验「选择安装位置」页给出的目录是否可写，不可写就回退默认位置（不让安装半路失败）
+;   2. 安装时把自签代码签名证书导入【当前用户】的「受信任的发布者」（TrustedPublisher）
+;   3. 安装时把分析环境装好（离线，自带 Python + wheel），用图形进度窗显示进度
+;
+; 为什么不导入「受信任的根」（Root）：
+;   2026-12-04 实测——无论 `certutil -addstore Root` 还是 PowerShell 的
+;   `Import-Certificate -CertStoreLocation Cert:\CurrentUser\Root`，
+;   Windows 都会弹「你即将从…安装证书…你想安装此证书吗？」系统确认框。
+;   一键静默安装（/S）会被这个框卡住，因此安装器只做不弹框的 TrustedPublisher。
+;
+; 后果（已知且接受）：只信任发布者时 Get-AuthenticodeSignature 仍可能返回
+;   "certificate chain terminates in a root which is not trusted"，
+;   双击 setup.exe 时仍会显示「未知发布者」。想消除只能换正式 CA（OV/EV），
+;   或在目标机手动信任根证书（随包 trust-cert.bat）。
+
+!include LogicLib.nsh
+
+!define MBCERT_THUMBPRINT "7862487C79F646A5004413D76F64F45A0735557B"
+!define MBCERT_FILE "MusicBox-Local-Build.cer"
+
+; 卸载/升级前把用户数据与分析运行时暂存到这里（与安装目录同在 %LOCALAPPDATA%，同卷 Rename 是瞬时的、不复制数据）
+!define MB_PRESERVE "$LOCALAPPDATA\HARMONIC-preserve"
+
+
+; ---------------------------------------------------------------
+; 1) 安装位置校验
+;    时机：目录页选完 → 本页 PRE（瞬间，不显示页面）→ 安装
+;    为什么不用目录页的 Leave 回调：electron-builder 的模板里直接把
+;    MUI_PAGE_DIRECTORY 插进去了，没有留回调钩子；而 customPageAfterChangeDir
+;    正好插在目录页与安装页之间，PRE 里 Abort 即可「只校验不显示」。
+; ---------------------------------------------------------------
+!macro customPageAfterChangeDir
+  ; 只在「安装器」那一趟编译里插页。electron-builder 会先用 BUILD_UNINSTALLER
+  ; 编译一次卸载器，那一趟里安装页被跳过，如果我们还定义这些函数就会变成
+  ; 「未引用函数」→ warning 6010 → 被 -WX 当成 error 直接失败（2026-12-04 踩过）。
+  !ifndef BUILD_UNINSTALLER
+    Page custom mbCheckDirInit mbCheckDirLeave
+  !endif
+!macroend
+
+!ifndef BUILD_UNINSTALLER
+
+; 这几个变量只被安装期的目录校验用到；放在守卫外面会让卸载器那一趟
+; 报 warning 6001（变量声明了却没人用），而 -WX 会把 warning 当 error。
+Var mbDefaultDir
+Var mbDirOk
+Var mbFileHandle
+
+Function mbCheckDirLeave
+  ; 永远走不到（PRE 里 Abort 了），保留空实现只为满足 Page custom 的签名
+FunctionEnd
+
+Function mbProbeDir
+  ; in: $INSTDIR   out: $mbDirOk = "1" 可写 / "0" 不可写
+  StrCpy $mbDirOk "0"
+  ClearErrors
+  CreateDirectory "$INSTDIR"
+  FileOpen $mbFileHandle "$INSTDIR\.mb-write-test" w
+  ${IfNot} ${Errors}
+    FileClose $mbFileHandle
+    Delete "$INSTDIR\.mb-write-test"
+    StrCpy $mbDirOk "1"
+  ${EndIf}
+FunctionEnd
+
+Function mbCheckDirInit
+  Call mbProbeDir
+  ${If} $mbDirOk == "1"
+    Abort          ; 可写：跳过本页，直接进安装页
+  ${EndIf}
+
+  ; 不可写（典型：有人选了 C:\Program Files，而我们是每用户安装、没有管理员权限）
+  MessageBox MB_ICONEXCLAMATION|MB_OK \
+    "所选安装位置不可写：$\r$\n$INSTDIR$\r$\n$\r$\n已自动改用默认位置：$\r$\n$mbDefaultDir$\r$\n$\r$\n（分析环境要往安装目录里写 Python 运行时，必须可写）"
+  StrCpy $INSTDIR "$mbDefaultDir"
+  Call mbProbeDir
+  ${If} $mbDirOk != "1"
+    MessageBox MB_ICONSTOP|MB_OK "连默认位置也无法写入，安装已取消。$\r$\n请检查磁盘权限后重试。"
+    Quit
+  ${EndIf}
+  Abort
+FunctionEnd
+
+!endif ; BUILD_UNINSTALLER
+
+!macro customInit
+  ; 目录页之前把安装器算出来的默认目录记下来，作为不可写时的回退目标。
+  ; 这里再包一层 !ifndef：$mbDefaultDir 只在安装器那趟声明，避免宏被意外插到
+  ; 卸载器上下文时炸成"unknown variable"。
+  !ifndef BUILD_UNINSTALLER
+    StrCpy $mbDefaultDir "$INSTDIR"
+  !endif
+!macroend
+
+; ---------------------------------------------------------------
+; 2) + 3) 证书 + 分析环境
+; ---------------------------------------------------------------
+!macro customInstall
+  ; 升级/重装：把上次卸载前暂存的用户数据与分析运行时搬回原位。
+  ; 顺序很重要——必须在调用 setup-analysis-runtime.ps1 之前，它才会「复用已有 Python」而不是重新装一遍。
+  ${If} ${FileExists} "${MB_PRESERVE}\MusicBoxData\*.*"
+  ${AndIfNot} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
+    DetailPrint "MusicBox: restoring user data (MusicBoxData)"
+    Rename "${MB_PRESERVE}\MusicBoxData" "$INSTDIR\MusicBoxData"
+  ${EndIf}
+
+  ${If} ${FileExists} "${MB_PRESERVE}\runtime\*.*"
+  ${AndIfNot} ${FileExists} "$INSTDIR\runtime\*.*"
+    DetailPrint "MusicBox: restoring analysis runtime (runtime)"
+    Rename "${MB_PRESERVE}\runtime" "$INSTDIR\runtime"
+  ${EndIf}
+  RMDir "${MB_PRESERVE}"
+
+  ${If} ${FileExists} "$INSTDIR\resources\${MBCERT_FILE}"
+    DetailPrint "MusicBox: trusting code signing certificate (current user, TrustedPublisher)"
+    nsExec::ExecToLog 'certutil -user -addstore TrustedPublisher "$INSTDIR\resources\${MBCERT_FILE}"'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "MusicBox: certificate import returned $0"
+    ${EndIf}
+  ${Else}
+    DetailPrint "MusicBox: certificate file not found, skipped"
+  ${EndIf}
+
+  ; 安装时就把分析环境装好（离线）：解压随包 embeddable Python → pip 引导 → 离线装依赖 → 自检。
+  ; 用 nsExec（隐藏控制台）而不是 ExecWait：脚本自己会弹一个图形进度窗（-Gui），
+  ; 既有进度条也不闪黑窗口；静默安装（/S）不加 -Gui，只写日志与 install-env-report.txt。
+  ${If} ${FileExists} "$INSTDIR\resources\setup-analysis-runtime.ps1"
+    DetailPrint "MusicBox: installing analysis environment (offline, may take several minutes)"
+    ${If} ${Silent}
+      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\setup-analysis-runtime.ps1" -AppRoot "$INSTDIR" -Silent'
+      Pop $0
+    ${Else}
+      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\setup-analysis-runtime.ps1" -AppRoot "$INSTDIR" -Gui'
+      Pop $0
+    ${EndIf}
+    ${If} $0 != 0
+      DetailPrint "MusicBox: analysis environment setup returned $0 (see install-env-report.txt)"
+    ${EndIf}
+  ${Else}
+    DetailPrint "MusicBox: setup-analysis-runtime.ps1 not found, analysis environment skipped"
+  ${EndIf}
+!macroend
+
+!macro customUnInstall
+  ; ── 关键：在 electron-builder 执行 `RMDir /r $INSTDIR`（uninstaller.nsh:187）之前
+  ;    把用户数据和分析运行时搬出去 ──
+  ; 我们的便携布局是 $INSTDIR\MusicBoxData（曲库/标签/分析库/模型）与 $INSTDIR\runtime（1.2 GB Python 环境）。
+  ; 不搬走的话：升级一次 = 曲库全丢 + Python 环境 3.8 万文件全部重装（这也是升级慢的主因之一）。
+  CreateDirectory "${MB_PRESERVE}"
+
+  ${If} ${FileExists} "$INSTDIR\MusicBoxData\*.*"
+    DetailPrint "MusicBox: preserving user data (MusicBoxData)"
+    RMDir /r "${MB_PRESERVE}\MusicBoxData"
+    ClearErrors
+    Rename "$INSTDIR\MusicBoxData" "${MB_PRESERVE}\MusicBoxData"
+    ${If} ${Errors}
+      MessageBox MB_ICONSTOP|MB_OK "无法暂存用户数据：$\r$\n$INSTDIR\MusicBoxData$\r$\n$\r$\n为避免误删曲库，本次卸载/升级已取消。请确认没有程序占用该目录后重试。"
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ${If} ${FileExists} "$INSTDIR\runtime\*.*"
+    DetailPrint "MusicBox: preserving analysis runtime (runtime)"
+    RMDir /r "${MB_PRESERVE}\runtime"
+    ClearErrors
+    Rename "$INSTDIR\runtime" "${MB_PRESERVE}\runtime"
+    ${If} ${Errors}
+      DetailPrint "MusicBox: could not preserve runtime, it will be reinstalled"
+    ${EndIf}
+  ${EndIf}
+
+  DetailPrint "MusicBox: removing code signing certificate from current user store"
+  nsExec::ExecToLog 'certutil -user -delstore TrustedPublisher ${MBCERT_THUMBPRINT}'
+  Pop $0
+  nsExec::ExecToLog 'certutil -user -delstore Root ${MBCERT_THUMBPRINT}'
+  Pop $0
+!macroend

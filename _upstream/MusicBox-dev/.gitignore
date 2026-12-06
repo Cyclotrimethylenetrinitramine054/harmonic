@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/pyinstaller/
+test-files/
+
+# IDE files
+.vscode/
+.idea/
+.vs/
+
+tmp/
+output/
+
+.claude
+.codex
+dosdel.bat
+*.docx
+*.doc
+README - 副本.md
+package-lock.json
+.codegraph

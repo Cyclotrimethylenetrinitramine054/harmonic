@@ -1,0 +1,28 @@
+# 统一换行：仓库内一律 LF，检出到工作区时也保持 LF（Windows 的建站脚本除外）。
+* text=auto eol=lf
+
+# Windows 脚本必须是 CRLF，否则 cmd.exe 会把行尾当成命令的一部分。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制：禁止任何换行转换与文本 diff。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.m4a binary
+*.node binary
+*.pyd binary
+*.dll binary
+*.exe binary
+*.zip binary
+*.f32 binary
+
+# 文档类不必参与语言统计的自动识别
+*.md text
+*.txt text

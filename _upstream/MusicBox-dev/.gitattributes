@@ -1,0 +1,5 @@
+# 本仓库不使用 Git LFS：
+# 大型音频不随仓库分发（见仓库根 .gitignore 与 _tools/ffmpeg/README-SOURCE.txt），
+# 保留 binary 属性即可，避免 LFS 过滤器在克隆者机器上取不到文件。
+*.flac binary
+*.mp3 binary

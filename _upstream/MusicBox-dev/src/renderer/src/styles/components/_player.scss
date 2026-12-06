@@ -1,0 +1,552 @@
+// Player — 底部常驻播放栏
+// 扁平化：1px 细边框 + token 上色，无渐变 / 无发光 / 无大阴影；圆角一律走 token。
+
+.player {
+  grid-area: player;
+  position: fixed;
+  bottom: 0;
+  right: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  height: 56px;
+  background-color: var(--color-player-bg);
+  border-top: 1px solid var(--color-border);
+  z-index: 100;
+}
+
+// ── 顶部进度条 ─────────────────────────────────────────────
+// 只做视觉容器：命中区域 10px，轨道 3px（hover 4px）。
+.progress-bar {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 var(--spacing-lg);
+}
+
+.progress-bar-container {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.progress-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  background: rgba(128, 128, 128, 0.2);
+  border-radius: var(--radius-sm);
+  transition: height var(--transition-fast);
+  overflow: visible;
+}
+
+.progress-bar-container:hover .progress-track,
+.progress-bar-container.dragging .progress-track {
+  height: 4px;
+}
+
+// ── 主体三段：左 信息 / 中 走带 / 右 音量与附加 ──────────────
+.controls {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 var(--spacing-lg);
+  gap: var(--spacing-md);
+}
+
+.blank {
+  flex-grow: 1;
+  min-width: 0;
+}
+
+// 左侧：曲目信息
+.playing {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.playing .container {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.track-cover-container {
+  position: relative;
+  flex: 0 0 auto;
+  height: 42px;
+  width: 42px;
+  cursor: pointer;
+  user-select: none;
+  transition: opacity var(--transition-normal);
+
+  &:hover {
+    opacity: 0.88;
+  }
+
+  &.hover .track-cover-overlay {
+    opacity: 1;
+  }
+}
+
+.track-cover {
+  height: 100%;
+  width: 100%;
+  border-radius: var(--border-radius-sm);
+  object-fit: cover;
+  transition: opacity var(--transition-normal);
+
+  &.loading {
+    opacity: 0.6;
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% {
+      opacity: 0.6;
+    }
+    50% {
+      opacity: 0.3;
+    }
+  }
+}
+
+.track-cover-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  border-radius: var(--border-radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--transition-normal);
+  pointer-events: none;
+}
+
+.lyrics-hint-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: 50%;
+
+  img {
+    width: 12px;
+    height: 12px;
+    filter: invert(0.2);
+  }
+}
+
+.track-info {
+  margin-left: var(--spacing-sm);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-width: 0;
+}
+
+// 用 .player/.track-info 前缀稳住行高，避免被曲目列表的 .track-info 规则盖掉导致撑破 56px 高度
+.player .track-info .track-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+
+  &.has-list:hover {
+    text-decoration: underline;
+  }
+}
+
+.player .track-info .track-artist {
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+// 情绪/风格/BPM/调性 一行小字（内容分析结果，非元数据标签）
+.player .track-info .track-radio-meta {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  &:empty {
+    display: none;
+  }
+}
+
+.like-button {
+  flex: 0 0 auto;
+  margin-left: var(--spacing-xs);
+}
+
+// ── 图标按钮：仅图标，hover 才出现底色 ───────────────────────
+.button-icon {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 8px;
+  background: transparent;
+  margin: 4px;
+  border-radius: 25%;
+  transition: background-color var(--transition-fast), opacity var(--transition-fast);
+  border: none;
+  cursor: pointer;
+
+  .icon {
+    color: var(--color-text);
+    height: 16px;
+    width: 16px;
+    // 浅色主题：纯黑色图标
+    filter: brightness(0) saturate(100%) invert(0);
+    transition: filter var(--transition-fast);
+  }
+
+  &:first-child {
+    margin-left: 0;
+  }
+
+  &:hover {
+    background: var(--color-hover);
+  }
+
+  &:active {
+    transform: scale(0.94);
+  }
+
+  &.active .icon {
+    // 激活状态保持主题色
+    filter: brightness(0) saturate(100%) invert(0.2) sepia(1) saturate(5) hue-rotate(220deg);
+  }
+
+  &.disabled {
+    cursor: default;
+    opacity: 0.38;
+
+    &:hover {
+      background: none;
+    }
+
+    &:active {
+      transform: unset;
+    }
+  }
+}
+
+// 播放栏内的按钮统一为 28px 见方（图标 16px + 6px 内边距）
+.player .button-icon {
+  margin: 0;
+  padding: 6px;
+  border-radius: var(--radius-md);
+
+  .icon {
+    margin: 0;
+  }
+}
+
+// 中间：走带控制
+.middle-control-buttons {
+  display: flex;
+  min-width: 0;
+}
+
+.middle-control-buttons .container {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+}
+
+.middle-control-buttons .play {
+  padding: 7px;
+
+  .icon {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+// 右侧：音量 + 附加按钮
+.right-control-buttons {
+  display: flex;
+  min-width: 0;
+}
+
+.right-control-buttons .container {
+  flex: 1;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+
+  .active .icon {
+    filter: brightness(0) saturate(100%) invert(0.2) sepia(1) saturate(5) hue-rotate(220deg);
+  }
+
+  .volume-control {
+    display: flex;
+    align-items: center;
+    margin-left: var(--spacing-xs);
+
+    .volume-bar {
+      width: 72px;
+    }
+  }
+}
+
+// ── 进度/音量统一视觉：细轨道 + 小圆点（hover 才出现）────────
+.progress-fill {
+  position: relative;
+  height: 100%;
+  width: 0%;
+  background: var(--color-primary);
+  border-radius: var(--radius-sm);
+  transition: width var(--transition-fast);
+}
+
+.progress-handle {
+  position: absolute;
+  top: 50%;
+  left: 0%;
+  transform: translate(-50%, -50%);
+  width: 8px;
+  height: 8px;
+  background: var(--color-primary);
+  border: 1px solid var(--color-player-bg);
+  border-radius: 50%;
+  visibility: hidden;
+  transition: visibility var(--transition-fast);
+  cursor: pointer;
+  z-index: 2;
+}
+
+// Show handle on hover or when dragging
+.progress-bar-container:hover .progress-handle,
+.progress-bar-container.dragging .progress-handle {
+  visibility: visible;
+}
+
+// Progress tooltip
+.progress-tooltip {
+  position: absolute;
+  bottom: 14px;
+  left: 0;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.progress-bar-container.dragging .progress-tooltip {
+  opacity: 1;
+}
+
+// Volume control
+.volume-slider-container {
+  width: 72px;
+  height: 10px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  position: relative;
+}
+
+.volume-slider {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  background: rgba(128, 128, 128, 0.2);
+  border-radius: var(--radius-sm);
+  transition: height var(--transition-fast);
+  overflow: visible;
+}
+
+.volume-slider-container:hover .volume-slider {
+  height: 4px;
+}
+
+.volume-fill {
+  height: 100%;
+  width: 70%;
+  background: var(--color-text);
+  opacity: 0.5;
+  border-radius: var(--radius-sm);
+  transition: width var(--transition-fast), background-color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.volume-handle {
+  position: absolute;
+  top: 50%;
+  left: 70%;
+  transform: translate(-50%, -50%);
+  width: 8px;
+  height: 8px;
+  background: var(--color-primary);
+  border: 1px solid var(--color-player-bg);
+  border-radius: 50%;
+  visibility: hidden;
+  transition: visibility var(--transition-fast);
+  cursor: pointer;
+  z-index: 2;
+}
+
+.volume-slider-container:hover .volume-handle {
+  visibility: visible;
+}
+
+.volume-slider-container:hover .volume-fill {
+  background: var(--color-primary);
+  opacity: 1;
+}
+
+// 迷你模式：此处只做基线复位，具体布局仍由 features/_mini-mode.scss 接管
+body.mini-mode {
+  .player {
+    border-top: none;
+  }
+
+  .progress-bar {
+    height: auto;
+    max-width: none;
+    padding: 0;
+  }
+}
+
+// 窄窗口：优先保住信息与走带，收掉装饰性内容
+@media (max-width: 1100px) {
+  .controls,
+  .progress-bar {
+    padding: 0 var(--spacing-md);
+  }
+
+  .right-control-buttons .container .volume-control .volume-bar {
+    width: 56px;
+  }
+
+  .volume-slider-container {
+    width: 56px;
+  }
+}
+
+@media (max-width: 900px) {
+  .track-radio-meta {
+    display: none;
+  }
+
+  .right-control-buttons .container .volume-control {
+    display: none;
+  }
+}
+
+// Dark theme adjustments
+[data-theme='dark'] {
+  .button-icon .icon {
+    // 深色主题：纯白色图标
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  .button-icon:hover .icon {
+    // 悬停时保持纯白色
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  .button-icon.active .icon {
+    // 激活状态保持主题色
+    filter: brightness(0) saturate(100%) invert(0.9) sepia(1) saturate(5) hue-rotate(220deg);
+  }
+
+  // 全屏按钮深色主题样式
+  .lyrics-fullscreen-button .fullscreen-btn .icon {
+    // 深色主题：纯白色图标
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  .lyrics-fullscreen-button .fullscreen-btn:hover .icon {
+    // 悬停时保持纯白色
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  // 歌词页面新控件深色主题样式
+  .volume-control-section .volume-btn .icon,
+  .playmode-control-section .playmode-btn .icon {
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  .volume-control-section .volume-btn:hover .icon,
+  .playmode-control-section .playmode-btn:hover .icon {
+    filter: brightness(0) saturate(100%) invert(1);
+  }
+
+  .volume-slider::-webkit-slider-thumb {
+    background: #ffffff;
+  }
+
+  .volume-slider::-moz-range-thumb {
+    background: #ffffff;
+  }
+
+  .lyrics-progress-handle {
+    background: #ffffff;
+  }
+
+  // 歌词页面音量滑块在暗色主题下的样式
+  .volume-control-section .volume-slider::-webkit-slider-thumb {
+    background: #ffffff;
+  }
+
+  .volume-control-section .volume-slider::-moz-range-thumb {
+    background: #ffffff;
+  }
+
+  .progress-handle,
+  .volume-handle {
+    border-color: var(--color-player-bg);
+  }
+
+  .progress-tooltip {
+    background: var(--color-surface);
+    color: var(--color-text);
+    border-color: var(--color-border);
+  }
+}

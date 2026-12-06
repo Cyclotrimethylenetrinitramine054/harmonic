@@ -1,0 +1,176 @@
+appId: io.github.cyclotrimethylenetrinitramine054.harmonic
+productName: HARMONIC
+# 可执行文件名跟随 productName（HARMONIC.exe）。构建脚本里 9 处引用已同步改名；
+# 数据目录名仍是 MusicBoxData（见 PortablePaths.DATA_DIR_NAME），改名会让老用户的曲库"失联"。
+copyright: Copyright © 2025-present Cyclotrimethylenetrinitramine054
+npmRebuild: false
+# 自用打包：跳过 asar 完整性校验（Electron 41 下校验失败会导致启动即退）
+disableAsarIntegrity: true
+electronFuses:
+  enableEmbeddedAsarIntegrityValidation: false
+directories:
+  output: dist-package
+  buildResources: build
+files:
+  - dist/main/**/*
+  - src/renderer/public/**/*
+  - node_modules/**/*
+  - "!node_modules/**/{CHANGELOG.md,README.md,readme.md,readme.txt,author,authors,contributors,copying,copyright,notice,Notice}"
+      # 注意：不要再用 *license*/*licence* 排除许可文本（glob 大小写敏感，会把小写 license 误删，
+      # ms / file-type / uint8arrays-extras 就被剥过）。许可证文件必须随包保留。
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!node_modules/**/*.d.ts"
+  - "!node_modules/.bin"
+  - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
+  - "!.editorconfig"
+  - "!**/._*"
+  - "!**/{.DS_Store,.git,.hg,.svn,CVS,RCS,SCCS,.gitignore,.gitattributes}"
+  - "!**/{__pycache__,thumbs.db,.flowconfig,.idea,.vs,.nyc_output}"
+  - "!**/{appveyor.yml,.travis.yml,circle.yml}"
+  - "!**/{npm-debug.log,yarn.lock,.yarn-integrity,.yarn-metadata.json}"
+  - "!**/requirements.txt"
+  - "!src/main/metadata_editor*"
+
+asarUnpack:
+  - "dist/main/NativeAudio.node"
+
+extraResources:
+  - from: "dist/main/NativeAudio.node"
+    to: "NativeAudio.node"
+    filter: ["**/*"]
+  # 相似电台的只读快照（radio.json + vectors.f32 + 标签覆盖）
+  - from: "data/radio"
+    to: "data/radio"
+    # README.md 是仓库内的生成说明，不随安装包发给用户
+    filter: ["**/*", "!README.md"]
+  # ---------- 随包分发的分析运行时（绿色版自带，拷走即用） ----------
+  # 注意：analysis/ _tools/ _models/ 实际位于工程目录的**上一级**（E:\music-player\），
+  # 不在 MusicBox-dev 里，所以 from 用 ../../ 回溯。落盘位置固定为
+  # <app>\resources\analysis-runtime\{analysis,_tools,_models}，
+  # 与 PortablePaths.analysisRootCandidates 的 resourcesDir\analysis-runtime 对齐。
+  # 分析代码（run_analysis.py 等，约 0.2 MB）
+  - from: "../../analysis"
+    to: "analysis-runtime/analysis"
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+  # 分析依赖的少量工具：根目录 .py（sandboxfix.py 等） + 静态 ffmpeg（约 133 MB，LGPLv3 构建）。
+  # 用「白名单」而不是「黑名单」，否则 node22/electron-cache/etmp/pylib 会带进 1.1 GB 垃圾。
+  # 不打包 ffprobe.exe（87 MB，分析链路没有引用它，已移到 _tools\etmp\ffmpeg-gpl-backup）。
+  - from: "../../_tools"
+    to: "analysis-runtime/_tools"
+    filter:
+      - "*.py"
+      - "README.md"
+      - "ffmpeg/ffmpeg.exe"
+      # ffmpeg 的许可证与来源说明必须随包（LGPLv3 要求附许可证全文 + 源码指引）
+      - "ffmpeg/LICENSE.txt"
+      - "ffmpeg/COPYING.GPLv3.txt"
+      - "ffmpeg/README-SOURCE.txt"
+      - "ffmpeg/ffmpeg-version.txt"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+  # CLAP 模型缓存（约 589 MB，HF 目录结构，无符号链接）。
+  # AnalysisRunner 在 <代码根>/_models 有内容时直接用它，避免安装后重新下载 586 MB 权重。
+  - from: "../../_models"
+    to: "analysis-runtime/_models"
+    filter:
+      - "**/*"
+      - "!.locks/**"
+      - "!**/*.incomplete"
+      - "!**/*.lock"
+      - "!**/*.tmp"
+  # 分析依赖清单：换机器时「一键准备环境」要靠它 pip install。
+  # PythonEnvironment.findRequirementsPath() 会优先在 <代码根>/requirement-analysis.txt 找。
+  # 第三方许可声明（由 _tools/gen-third-party-notices.cjs 生成，打包前用 _tools/refresh-notices.ps1 刷新）
+  - from: "THIRD-PARTY-NOTICES.txt"
+    to: "THIRD-PARTY-NOTICES.txt"
+  # 本应用自身的 MIT 许可证 + 上游版权声明（MIT 要求随副本保留）
+  - from: "LICENSE"
+    to: "LICENSE.txt"
+  - from: "../../requirements-analysis.txt"
+    to: "analysis-runtime/requirements-analysis.txt"
+  # 自签代码签名证书的公开部分：安装器会静默导入「受信任的发布者」+「受信任的根」，
+  # 用户也可手动运行随包的 trust-cert.bat。
+  - from: "../../_tools/etmp/musicbox-local-codesign.cer"
+    to: "MusicBox-Local-Build.cer"
+  # 静默导入证书的 PowerShell 助手（Import-Certificate 无 UI，见 build/installer.nsh）
+  - from: "../../_tools/etmp/trust-cert-silent.ps1"
+    to: "trust-cert-silent.ps1"
+  # 安装时检查分析环境（Python / venv / 离线 wheel），只检查不安装
+  - from: "../../_tools/etmp/check-analysis-env.ps1"
+    to: "check-analysis-env.ps1"
+  # 安装时真正把分析环境装好（解压 embeddable Python + 离线 pip 安装）
+  - from: "../../_tools/etmp/setup-analysis-runtime.ps1"
+    to: "setup-analysis-runtime.ps1"
+  # 安装期离线包：embeddable Python（由 fetch-missing-bits.bat 下载）
+  - from: "../../_tools/install-bundle"
+    to: "install-bundle"
+    filter:
+      - "python-embed.zip"
+  # 安装期离线包：依赖 wheel（复用 fetch-wheels.bat 已下好的目录，避免重复下载 261 MB）
+  - from: "../../_tools/analysis-wheels"
+    to: "install-bundle/wheels"
+    filter:
+      - "*.whl"
+
+win:
+  # Windows 用多尺寸 .ico（16..256），由 _tools\etmp\logo\install-icons.ps1 生成；
+  # 矢量源文件在 build/icons/logo.svg
+  icon: build/icons/icon.ico
+  target:
+    # 只出 NSIS 安装包。portable（7z 自解压）已移除：打包进 analysis-runtime 后
+    # 资源目录约 1 GB，自解压壳每次双击都要解 1 GB 到 %TEMP%，启动 25-40 秒，不可接受。
+    # 需要「单文件分发」时另行构建一个不含 _models 的瘦身 portable（见 docs）。
+    - target: nsis
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+  artifactName: ${productName}-${version}-portable.${ext}
+
+# 只保留中英语言包：portable 每次都要把整个目录解压到 %TEMP%，砍掉 40 多个
+# locale 能明显减少解压量与 AV 扫描量（启动慢的主因就是这个解压）。
+electronLanguages:
+  - zh-CN
+  - en-US
+
+portable:
+  artifactName: ${productName}-${version}-portable.${ext}
+  unpackDirName: MusicBox
+
+nsis:
+  # 向导式安装（不是一击静默安装）。为什么改：
+  #   1. 包体 920 MB，一击安装时只有一个很小、容易被挡住的进度窗口，用户看不出「好没好」，
+  #      会以为没点上而反复双击 —— 向导页一出现就说明「已经在装了」。
+  #   2. 安装到一半要弹出分析环境控制台（[1/5]..[5/5]），向导能把它保留在正式流程里讲清楚。
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  # 允许自定义安装位置。默认仍是 %LOCALAPPDATA%\Programs\musicbox（每用户安装，不需要管理员）。
+  # 选到不可写目录（例如 C:\Program Files）时，build/installer.nsh 里的 mbCheckDirInit
+  # 会在安装开始前探测并回退到默认位置，不会装一半失败。
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: HARMONIC
+  runAfterFinish: true
+  # 用户数据放在 <exe>\MusicBoxData（便携布局），卸载不要碰它，便于升级/重装保留曲库
+  deleteAppDataOnUninstall: false
+  # NSIS 界面语言：中文系统自动用简体中文
+  installerLanguages:
+    - zh_CN
+    - en_US
+  multiLanguageInstaller: true
+  artifactName: ${productName}-setup-${version}.${ext}
+  # 自定义安装脚本：安装时静默把自签证书导入「受信任的发布者」，卸载时删除。
+  # 只动 TrustedPublisher（不碰根证书库），因此不会触发 Windows 的 CA 确认弹框。
+  # makensis 的 warning 默认被当成 error（-WX）。我们的 installInclude 里定义了
+  # 只在安装器那一趟编译的辅助函数，卸载器那一趟天然不被引用 → 6010 警告 → 打包失败。
+  # 这里放开 warning，真正的 Error 仍然会让构建失败。
+  warningsAsErrors: false
+  include: build/installer.nsh
+
+
+
+

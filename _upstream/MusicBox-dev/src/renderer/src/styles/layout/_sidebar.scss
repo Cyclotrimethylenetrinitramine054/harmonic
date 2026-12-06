@@ -1,0 +1,317 @@
+// Sidebar — 左侧常驻导航
+// 密度对齐首页/设置页：分组标题 11px 小号 Latin 标签，行高 34px，图标 16px，文字 13px。
+
+.sidebar {
+  grid-area: sidebar;
+  background: var(--color-sidebar-bg);
+  border-right: 1px solid var(--color-border);
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+  transition: all var(--transition-normal);
+
+  // 隐藏滚动条但保持滚动功能
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* IE and Edge */
+
+  &::-webkit-scrollbar {
+    display: none; /* Chrome, Safari, Opera */
+  }
+
+  // 收缩状态
+  &.collapsed {
+    // 保持原有的滚动功能，但优化滚动条显示
+    overflow-y: auto;
+    overflow-x: visible;
+
+    .sidebar-content {
+      padding: var(--spacing-sm) var(--spacing-xs);
+    }
+
+    .sidebar-title,
+    .sidebar-text {
+      opacity: 0;
+      visibility: hidden;
+      width: 0;
+      overflow: hidden;
+    }
+
+    .sidebar-link,
+    .sidebar-button {
+      justify-content: center;
+      padding: 0;
+      height: 36px;
+
+      .sidebar-icon {
+        margin-right: 0;
+      }
+    }
+
+    // 收缩状态下的用户歌单区域样式
+    #user-playlists-section {
+      // 防止hover效果导致滚动条出现
+      overflow: visible;
+
+      .sidebar-title {
+        display: none; // 隐藏"我的歌单"标题
+      }
+
+      // 歌单列表容器
+      .user-playlists-list {
+        // 确保列表容器不会因为hover效果产生滚动
+        overflow: visible;
+        padding: 0 var(--spacing-xs);
+      }
+
+      .playlist-sidebar-item {
+        justify-content: center;
+        padding: var(--spacing-xs);
+        margin-bottom: var(--spacing-xs);
+
+        // 隐藏文字内容
+        .playlist-name,
+        .playlist-count,
+        .sidebar-playlist-actions {
+          display: none;
+        }
+
+        // 封面图片样式调整
+        .sidebar-playlist-cover {
+          width: 32px;
+          height: 32px;
+          margin-right: 0;
+          border-radius: var(--border-radius-md);
+        }
+
+        // 默认图标样式调整
+        .sidebar-icon {
+          width: 24px;
+          height: 24px;
+          margin-right: 0;
+        }
+      }
+    }
+
+    // 收缩状态下的网络磁盘区域样式
+    #network-drives-section {
+      overflow: visible;
+
+      .sidebar-title {
+        display: none; // 隐藏"网络磁盘"标题
+      }
+
+      // 网络磁盘列表容器
+      #network-drives-list {
+        overflow: visible;
+        padding: 0 var(--spacing-xs);
+      }
+
+      .network-drive-sidebar-item {
+        justify-content: center;
+        padding: var(--spacing-xs);
+        margin-bottom: var(--spacing-xs);
+
+        // 隐藏文字内容和操作按钮
+        .drive-name,
+        .sidebar-drive-actions {
+          display: none;
+        }
+
+        // 图标样式调整
+        .drive-icon {
+          width: 24px;
+          height: 24px;
+          margin-right: 0;
+        }
+      }
+    }
+
+    // 收缩状态下按钮居中显示
+    .sidebar-toggle {
+      right: 50%;
+      transform: translateX(50%);
+    }
+
+    .sidebar-toggle-btn {
+      .collapse-icon {
+        display: none;
+      }
+
+      .expand-icon {
+        display: block;
+      }
+    }
+  }
+}
+
+// 侧边栏切换按钮
+.sidebar-toggle {
+  position: absolute;
+  top: 10px;
+  right: var(--spacing-sm);
+  z-index: 10;
+  transition: all var(--transition-normal);
+}
+
+.sidebar-toggle-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast),
+  color var(--transition-fast);
+
+  &:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .icon {
+    width: 14px;
+    height: 14px;
+    transition: filter var(--transition-fast);
+    // 浅色主题：纯黑色图标
+    filter: brightness(0) saturate(100%) invert(0);
+  }
+
+  &:hover .icon {
+    // 悬停时保持纯黑色
+    filter: brightness(0) saturate(100%) invert(0);
+  }
+
+  // 默认状态下的图标显示
+  .collapse-icon {
+    display: block;
+  }
+
+  .expand-icon {
+    display: none;
+  }
+}
+
+.sidebar-content {
+  padding: var(--spacing-md) 12px;
+  padding-top: 52px; // 为切换按钮留出空间
+  transition: all var(--transition-normal);
+}
+
+.sidebar-section {
+  margin-bottom: 18px;
+
+  &:last-child {
+    margin-bottom: var(--spacing-sm);
+  }
+}
+
+// 分组标题：与设置页/首页的小号 Latin 标签一致
+.sidebar-title {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+  padding-left: 10px;
+  margin-bottom: 6px;
+  transition: all var(--transition-normal);
+}
+
+.sidebar-menu {
+  list-style: none;
+}
+
+.sidebar-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font-size: 13px;
+  line-height: 1.2;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+  margin-bottom: 2px;
+
+  &:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  // 选中态：极淡底色 + 2px 左侧竖条，不做整块高亮
+  &.active {
+    background: rgba(var(--color-primary-rgb), 0.07);
+    color: var(--color-primary);
+    font-weight: 500;
+
+    &::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 8px;
+      bottom: 8px;
+      width: 2px;
+      border-radius: 1px;
+      background: var(--color-primary);
+    }
+  }
+}
+
+.sidebar-button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.2;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+
+  &:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+// 侧边栏图标和文字
+.sidebar-icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 10px;
+  fill: currentColor;
+  flex-shrink: 0;
+  transition: filter var(--transition-fast);
+  // 浅色主题：纯黑色图标（非激活状态）
+  filter: brightness(0) saturate(100%) invert(0);
+}
+
+// 激活状态的图标颜色优先级更高
+.sidebar-link.active .sidebar-icon {
+  // 浅色主题：激活状态使用蓝色主题色
+  filter: brightness(0) saturate(100%) invert(0.2) sepia(1) saturate(5) hue-rotate(220deg) !important;
+}
+
+.sidebar-text {
+  transition: all var(--transition-normal);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+// 用户歌单 / 网络磁盘条目：仅补 hover 底色（条目本身样式在各自的样式表里）
+#sidebar {
+  .playlist-sidebar-item:hover,
+  .network-drive-sidebar-item:hover {
+    background: var(--color-hover);
+  }
+}
