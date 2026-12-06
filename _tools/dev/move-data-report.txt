@@ -1,5 +1,0 @@
-src_exists=True
-moved=ok
-src_exists_after=False
-dst_exists=True
-dst_files=216
