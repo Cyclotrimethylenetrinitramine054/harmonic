@@ -96,8 +96,18 @@ export function bindCoverContextMenu(): void {
             const matched = COVER_SELECTORS.find((selector) => target.closest(selector));
             if (!matched) return;
 
+            // 曲目列表里的缩略图不归这里管：每个列表行有自己的右键菜单（含「更换封面」），
+            // 而这里取的是「当前播放」的 track，会串成别的歌（典型症状：右击列表第二首，
+            // 弹出的是正在播放那首的封面框，且列表菜单不出现）。
+            if (target.closest('.track-item, .track-row, .trackx, .track-list')) return;
+
             const track = playbackStoreProvider.getState().currentTrack as Track | null;
             if (!track) return;
+
+            // 再兜一层：被点封面自带 data-file-path 且与当前播放不一致时，说明不是它的封面
+            const coverImage = target.closest('img[data-file-path]') as HTMLImageElement | null;
+            const clickedPath = coverImage?.dataset.filePath;
+            if (clickedPath && track.filePath && clickedPath !== String(track.filePath)) return;
 
             // 捕获阶段接管，避免和曲目列表的右键菜单重复弹出
             event.preventDefault();
