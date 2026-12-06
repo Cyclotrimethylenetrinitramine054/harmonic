@@ -1,6 +1,6 @@
 {
   "name": "harmonic",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Holistic Acoustic Repository Management, Orchestration, and Neural Indexing Core - Local Autonomous Deployment, Portable Edition (HARMONIC)",
   "main": "dist/main/main.js",
   "author": {
