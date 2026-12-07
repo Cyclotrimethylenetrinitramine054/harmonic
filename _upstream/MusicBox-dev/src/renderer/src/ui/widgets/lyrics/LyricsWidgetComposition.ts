@@ -1,4 +1,5 @@
 import {playbackUiStateService} from "@/features/playback/service/PlaybackUiStateService";
+import {LyricsContextMenuController} from "@ui/widgets/lyrics/LyricsContextMenuController";
 import {LyricsCoverArtController} from "@ui/widgets/lyrics/LyricsCoverArtController";
 import {resolveLyricsElements} from "@ui/widgets/lyrics/LyricsElementRegistry";
 import {LyricsLayoutController} from "@ui/widgets/lyrics/LyricsLayoutController";
@@ -23,6 +24,7 @@ interface LyricsWidgetCompositionOptions {
 
 class LyricsWidgetComposition {
     readonly elements: LyricsElements;
+    private readonly contextMenuController: LyricsContextMenuController;
     private readonly coverArtController: LyricsCoverArtController;
     private readonly layoutController: LyricsLayoutController;
     private readonly lyricsLoader: LyricsLoaderController;
@@ -48,6 +50,11 @@ class LyricsWidgetComposition {
         this.coverArtController = new LyricsCoverArtController({
             background: this.elements.background,
             trackCover: this.elements.trackCover
+        });
+
+        this.contextMenuController = new LyricsContextMenuController({
+            lyricsDisplay: this.elements.lyricsDisplay,
+            addDomListener: this.addDomListener
         });
 
         this.layoutController = new LyricsLayoutController({
@@ -138,10 +145,12 @@ class LyricsWidgetComposition {
         this.layoutController.bind();
         this.playbackControls.bind();
         this.playbackStateController.bind();
+        this.contextMenuController.bind();
         this.bound = true;
     }
 
     resetAfterHide(): void {
+        this.contextMenuController.hide();
         this.trackInfoController.reset();
         this.lyricsLoader.reset();
         this.renderController.setPlaying(false);
@@ -149,6 +158,7 @@ class LyricsWidgetComposition {
     }
 
     destroy(): void {
+        this.contextMenuController.destroy();
         this.playbackStateController.destroy();
         this.coverArtController.destroy();
         this.renderController.reset();

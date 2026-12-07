@@ -25,6 +25,7 @@
 
 import {EventEmitter} from 'events';
 import {spawn} from 'child_process';
+import {StringDecoder} from 'string_decoder';
 import * as fs from 'fs';
 import * as path from 'path';
 import {getPortableLayout} from '../../core/PortablePaths';
@@ -46,6 +47,16 @@ export interface AnalysisStatus {
     log: string[];
     root: string | null;
     message: string;
+    /**
+     * 本轮统计，来自 run_analysis.py 的统计行；还没输出或被跳过（曲库为空等）时为 null。
+     * - discovered：扫描到的音频文件总数
+     * - pending：本轮真正要分析的曲目数（= 需要重算的）
+     * - skipped：命中增量判定、本次直接跳过复用的曲目数
+     * 恒满足 discovered = pending + skipped（Python 侧 skipped 就是 discovered 减 pending）。
+     */
+    discovered: number | null;
+    pending: number | null;
+    skipped: number | null;
     /** 环境探测结论原文透传（渲染端据此展示状态/缺失依赖） */
     environment: PythonEnvReport;
     /** 快捷字段，等于 environment.canPrepare（渲染端少解一层） */
@@ -55,6 +66,31 @@ export interface AnalysisStatus {
 }
 
 const LOG_LIMIT = 200;
+
+/**
+ * run_analysis.py 统计行的解析正则：
+ *   `[stats] 发现 380 首（增量），待分析 12 首，跳过 368 首`
+ *
+ * 兼容性取舍（宁可解析失败也不要解析错）：
+ * - 括号/逗号全角、半角都接受（旧版/换排版都能读）；
+ * - 不依赖 `[stats]` 前缀（旧构建没有它也能解析）；
+ * - 三个字段必须按「发现 → 待分析 → 跳过」的顺序出现，缺一个就整行放弃。
+ * 捕获组：1=discovered，2=mode 文案，3=pending，4=skipped。
+ */
+const STATS_LINE =
+    /发现\s*(\d+)\s*首\s*[（(]\s*([^）)]*?)\s*[）)]\s*[，,]\s*待分析\s*(\d+)\s*首\s*[，,]\s*跳过\s*(\d+)\s*首/;
+
+/** 统计三件套（未解析到前三个字段都是 null） */
+interface AnalysisCounts {
+    discovered: number | null;
+    pending: number | null;
+    skipped: number | null;
+}
+
+/** 统计的初始值 / 每轮复位值 */
+function emptyStats(): AnalysisCounts {
+    return {discovered: null, pending: null, skipped: null};
+}
 
 /**
  * 自己这份探测缓存的寿命。与 PythonEnvironment 内部缓存同量级：
@@ -183,6 +219,8 @@ export class AnalysisRunner extends EventEmitter {
     private running = false;
     private preparing = false;
     private log: string[] = [];
+    /** 本轮「发现 / 待分析 / 跳过」统计（从 Python 统计行解析，未开始解析前为 null） */
+    private stats: AnalysisCounts = emptyStats();
     /** 最近一次环境探测结论（惰性填充；构造期不碰，避免阻塞启动） */
     private envReport: PythonEnvReport | null = null;
     /** 上面那份结论的探测时刻（ms），用于 TTL 判断 */
@@ -283,6 +321,9 @@ export class AnalysisRunner extends EventEmitter {
             log: this.log.slice(-40),
             root: this.root,
             message: this.message,
+            discovered: this.stats.discovered,
+            pending: this.stats.pending,
+            skipped: this.stats.skipped,
             environment,
             canPrepare: environment.canPrepare,
             preparing: this.preparing
@@ -378,6 +419,8 @@ export class AnalysisRunner extends EventEmitter {
         this.running = true;
         this.exitCode = null;
         this.log = [];
+        // 清掉上一轮的数字：否则用户点新一次分析、统计行还没到，界面会先显示旧值
+        this.stats = emptyStats();
         this.message = '';
         // 每轮分析的第一行：日志里能直接看出本次用的是哪个解释器
         this.lastEnvLine = this.environmentLine(environment);
@@ -450,7 +493,41 @@ export class AnalysisRunner extends EventEmitter {
         if (!text) return;
         this.log.push(text);
         if (this.log.length > LOG_LIMIT) this.log.splice(0, this.log.length - LOG_LIMIT);
+        this.applyStatsLine(text);
         this.emit('line', text);
+    }
+
+    /**
+     * 从 Python 输出里认出「发现 / 待分析 / 跳过」统计行并记下来。
+     * 认不出就保持原值（null），绝不因为解析失败去猜数字——显示「不知道」比显示错的强。
+     */
+    private applyStatsLine(line: string): void {
+        // 先用关键词做廉价过滤：整段日志里只有统计行同时含「待分析」和「跳过」，
+        // 收尾行「完成：新增 0，跳过 1…」不含前者，不会误入正则
+        if (!line.includes('待分析') || !line.includes('跳过')) return;
+        const matched = STATS_LINE.exec(line);
+        if (!matched) return;
+        const discovered = Number(matched[1]);
+        const pending = Number(matched[3]);
+        const skipped = Number(matched[4]);
+        if (!Number.isFinite(discovered) || !Number.isFinite(pending) || !Number.isFinite(skipped)) return;
+        this.stats = {discovered, pending, skipped};
+    }
+
+    /**
+     * 完成文案。核心诉求：用户点完「分析曲库」要能一眼看出本次到底分析了多少、
+     * 有多少是复用的旧结果——否则「看着日志刷了很久」就会被理解成「每次都全量重算」。
+     */
+    private doneMessage(): string {
+        const {discovered, pending, skipped} = this.stats;
+        if (discovered === null || pending === null || skipped === null) {
+            // 没拿到统计（Python 版本较旧 / 输出被截断）：退回原来的说法，不要瞎编数字
+            return '分析完成';
+        }
+        if (pending === 0) {
+            return `曲库已全部分析（${discovered} 首），本次无需重算（跳过 ${skipped} 首）`;
+        }
+        return `分析完成：本次重算 ${pending} 首，跳过 ${skipped} 首（共 ${discovered} 首）`;
     }
 
     private pythonEnv(): NodeJS.ProcessEnv {
@@ -490,18 +567,31 @@ export class AnalysisRunner extends EventEmitter {
                 windowsHide: true
             });
 
-            const handle = (chunk: Buffer): void => {
-                for (const line of chunk.toString('utf-8').split('\n')) {
-                    this.pushLine(line);
-                }
+            // 按「行」而不是按「块」处理输出：一个 stdout 分块可能只含半行，
+            // 也可能在中文 UTF-8 多字节处断开（StringDecoder 负责把半个汉字拼回来）。
+            // 不这么做的话，统计行会有概率被切成两半，解析就没了。
+            const decoder = new StringDecoder('utf-8');
+            let buffered = '';
+            const drain = (text: string, flush: boolean): void => {
+                buffered += text;
+                const parts = buffered.split('\n');
+                if (!flush) buffered = parts.pop() ?? '';
+                else buffered = '';
+                for (const line of parts) this.pushLine(line);
             };
+
+            const handle = (chunk: Buffer): void => drain(decoder.write(chunk), false);
             child.stdout.on('data', handle);
             child.stderr.on('data', handle);
             child.on('error', (error) => {
                 this.pushLine(`[spawn error] ${error.message}`);
                 finish(-1);
             });
-            child.on('close', (code) => finish(code ?? -1));
+            child.on('close', (code) => {
+                // 最后一截没有换行结尾的残留也要吐出来（Python 异常栈末尾就是这种）
+                drain(decoder.end(), true);
+                finish(code ?? -1);
+            });
         });
     }
 
@@ -573,7 +663,7 @@ export class AnalysisRunner extends EventEmitter {
                 this.message = '所有曲目都分析失败了（失败原因见 failures.jsonl）';
             } else if (exportCode === 0) {
                 this.stage = 'done';
-                this.message = '分析完成';
+                this.message = this.doneMessage();
             } else {
                 this.stage = 'error';
                 this.message = `导出失败（退出码 ${exportCode}）`;

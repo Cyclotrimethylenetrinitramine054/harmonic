@@ -191,7 +191,17 @@ def main(argv: list[str]) -> int:
     pending = build_plan(conn, files, model_id, args)
     skipped = len(files) - len(pending)
     mode = "只重试失败项" if args.retry_failed else ("强制重算" if args.force else "增量")
-    print(f"发现 {len(files)} 首（{mode}），待分析 {len(pending)} 首，跳过 {skipped} 首")
+    # 这一行是主进程唯一的数据来源：AnalysisRunner 会解析出「发现/待分析/跳过」三个数字，
+    # 显示在「分析曲库」按钮和结束提示里。约定：
+    #   - 固定 `[stats]` 前缀，字段顺序固定，便于人眼与日志检索；
+    #   - 括号用全角（中文排版），主进程的解析正则同时兼容全角/半角；
+    #   - flush=True：模型加载前就把这行送到父进程（PYTHONUNBUFFERED=1 之外的兜底），
+    #     用户点下按钮后 1 秒内就能看到「待分析 M 首」，而不是干等模型。
+    print(
+        f"[stats] 发现 {len(files)} 首（{mode}），"
+        f"待分析 {len(pending)} 首，跳过 {skipped} 首",
+        flush=True,
+    )
 
     extractor = None
     if pending and not args.no_clap:

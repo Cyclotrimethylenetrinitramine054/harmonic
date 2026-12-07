@@ -9,7 +9,7 @@
 
 import type {MusicBoxSettings} from '@api/types/settings';
 
-export const DEFAULT_AUTOPLAY = true;
+export const DEFAULT_AUTOPLAY = false;
 export const DEFAULT_REMEMBER_POSITION = true;
 
 function readBoolean(
@@ -21,7 +21,12 @@ function readBoolean(
     return typeof value === 'boolean' ? value : fallback;
 }
 
-/** 启动后是否自动开始播放（未设置过时按默认 true） */
+/**
+ * 恢复上次记录后是否立即开始播放（未设置过时按默认 false）。
+ *
+ * 只决定「恢复上次对话后要不要 play()」，不决定「要不要从曲库第一首开始播」：
+ * 没有上次记录时启动流程保持空队列，不会自行加载歌曲。
+ */
 export function resolveAutoplay(settings: MusicBoxSettings | null | undefined): boolean {
     return readBoolean(settings, 'autoplay', DEFAULT_AUTOPLAY);
 }

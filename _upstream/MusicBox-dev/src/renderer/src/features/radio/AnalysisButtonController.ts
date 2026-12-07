@@ -31,13 +31,55 @@ const DEFAULT_TITLE = '分析新歌（情绪/风格/BPM）';
 
 const STAGE_LABELS: Record<AnalysisStage, string> = {
     idle: '空闲',
-    analyzing: '分析中',
+    analyzing: '分析曲目',
     exporting: '导出快照',
     preparing: '准备分析环境',
     done: '完成',
     empty: '曲库为空',
     error: '出错'
 };
+
+/** 本轮「发现 / 待分析 / 跳过」统计，三项齐全才认为可展示 */
+interface AnalysisCounts {
+    discovered: number;
+    pending: number;
+    skipped: number;
+}
+
+/**
+ * 读出统计数字。
+ * 主进程侧这三个字段可能是 `null`（还没输出统计行）或 `undefined`（旧版本主进程），
+ * 所以只认「三个都是 number」——把「不知道」显示成 0 会让用户以为一首都不用分析。
+ */
+function readCounts(status: AnalysisStatus): AnalysisCounts | null {
+    const {discovered, pending, skipped} = status;
+    if (typeof discovered !== 'number' || typeof pending !== 'number' || typeof skipped !== 'number') {
+        return null;
+    }
+    return {discovered, pending, skipped};
+}
+
+/** 「待分析 M / 共 N 首（跳过 K）」 */
+function formatCounts(counts: AnalysisCounts): string {
+    return `待分析 ${counts.pending} / 共 ${counts.discovered} 首（跳过 ${counts.skipped}）`;
+}
+
+/**
+ * 完成提示。用户最大的困惑是「明明有标签，为什么每次还分析很久」，
+ * 所以结束语必须点明本次实际重算了几首、复用了多少旧结果。
+ */
+function finishText(status: AnalysisStatus): string {
+    const counts = readCounts(status);
+    if (!counts) {
+        // 拿不到数字（旧版主进程 / 统计行没解析到）：主进程的 message 已经是整句，
+        // 直接用它，别再拼一个「分析完成：」前缀（否则会出现「分析完成：分析完成」）
+        return status.message || '分析完成：快照已更新';
+    }
+    if (counts.pending === 0) {
+        return `曲库已全部分析（${counts.discovered} 首），本次无需重算（跳过 ${counts.skipped} 首）`;
+    }
+    return `分析完成：本次重算 ${counts.pending} 首，跳过 ${counts.skipped} 首（共 ${counts.discovered} 首）`;
+}
 
 function resolveBridge(): AnalysisBridge | null {
     const api = (window as unknown as {electronAPI?: {analysis?: AnalysisBridge}}).electronAPI;
@@ -96,7 +138,8 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
                 button.title = DEFAULT_TITLE;
             }
             if (status.stage === 'done') {
-                showToast(`分析完成：${status.message || '快照已更新'}`, 'success', 2600);
+                // 用统计数字说话：本次重算多少 / 跳过多少，别再只说「快照已更新」
+                showToast(finishText(status), 'success', 3600);
             } else if (status.stage === 'empty') {
                 // 曲库为空不是故障：给一句能照做的提示，别用红色「分析失败」吓人
                 showToast(status.message || '曲库为空：请先添加音乐文件夹并扫描', 'info', 4200);
@@ -120,11 +163,17 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
                     return;
                 }
                 if (status.running) {
-                    button.title = `分析中（${STAGE_LABELS[status.stage]}）…`;
+                    // 统计行在模型加载前就输出，所以「待分析 M 首」几乎立刻可读，
+                    // 用户不用盯着刷屏的日志猜这次到底要跑多少首。
+                    const counts = readCounts(status);
+                    button.title = counts
+                        ? `分析中（${STAGE_LABELS[status.stage]}）· ${formatCounts(counts)}`
+                        : `分析中（${STAGE_LABELS[status.stage]}）…`;
                     if (lastLine) button.dataset.hint = lastLine;
                     if (!overlay.visible) {
                         overlay.show({title: '正在分析曲库', steps: ANALYZE_STEPS, blocking: false});
                     }
+                    if (counts) overlay.setTitle(`正在分析曲库 · ${formatCounts(counts)}`);
                     overlay.update(status.stage === 'exporting' ? 1 : 0, status.log);
                     return;
                 }

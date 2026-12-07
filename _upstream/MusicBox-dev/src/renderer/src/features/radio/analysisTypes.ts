@@ -25,4 +25,12 @@ export interface AnalysisStatus {
     environment?: AnalysisEnvironment;
     canPrepare?: boolean;
     preparing?: boolean;
+    /**
+     * 本轮统计（主进程从 run_analysis.py 的统计行解析）。
+     * 未开始分析 / 统计行还没输出 / 主进程没有这些字段时均为 null（或 undefined）。
+     * 恒满足 discovered = pending + skipped。
+     */
+    discovered?: number | null;
+    pending?: number | null;
+    skipped?: number | null;
 }

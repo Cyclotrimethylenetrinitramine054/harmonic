@@ -110,84 +110,92 @@ export class PlaybackAppController {
             const settings = (cacheManager.getLocalCache('musicbox-settings') || {}) as MusicBoxSettings;
             const playbackState = cacheManager.getLocalCache('playback-state') as PlaybackStateSnapshot | null;
 
-            if (resolveRememberPosition(settings) && playbackState) {
-                const {currentTrack, position, playlist, currentIndex, playMode} = playbackState;
+            // 没有上次记录（或用户关掉了「记住播放位置」）时保持空队列：
+            // autoplay 只表示「恢复上次记录后要不要立即开播」，不代表「从曲库第一首开始播」，
+            // 所以这里既不 loadTrack 也不调 autoplayFirstTrack。
+            if (!resolveRememberPosition(settings) || !playbackState) {
+                console.log('ℹ️ App: 没有上次播放记录，保持空队列');
+                return;
+            }
 
-                if (playMode) {
-                    this.integrations.setPlayMode(playMode);
+            const {currentTrack, position, playlist, currentIndex, playMode} = playbackState;
+            const shouldAutoplay = resolveAutoplay(settings);
+
+            if (playMode) {
+                this.integrations.setPlayMode(playMode);
+            }
+
+            if (playlist && playlist.length > 0) {
+                const validTracks: Track[] = [];
+                let validCurrentIndex = -1;
+
+                for (let i = 0; i < playlist.length; i++) {
+                    const track = playlist[i];
+                    if (track && track.filePath) {
+                        validTracks.push(track);
+                        if (i === currentIndex) {
+                            validCurrentIndex = validTracks.length - 1;
+                        }
+                    }
                 }
 
-                if (playlist && playlist.length > 0) {
-                    const validTracks: Track[] = [];
-                    let validCurrentIndex = -1;
+                // 有记录但没有可用的歌曲：降级为空队列，不自动播第一首
+                if (validTracks.length === 0) {
+                    console.warn('⚠️ App: 播放列表中没有有效歌曲，保持空队列');
+                    return;
+                }
 
-                    for (let i = 0; i < playlist.length; i++) {
-                        const track = playlist[i];
-                        if (track && track.filePath) {
-                            validTracks.push(track);
-                            if (i === currentIndex) {
-                                validCurrentIndex = validTracks.length - 1;
-                            }
-                        }
-                    }
+                // 恢复上次的队列时，如果上次是电台模式，就原样接上而不是重排
+                markRadioQueueRestorePending();
+                await this.integrations.setPlaylist(validTracks, validCurrentIndex);
 
-                    if (validTracks.length > 0) {
-                        // 恢复上次的队列时，如果上次是电台模式，就原样接上而不是重排
-                        markRadioQueueRestorePending();
-                        await this.integrations.setPlaylist(validTracks, validCurrentIndex);
-
-                        if (validCurrentIndex >= 0 && validTracks[validCurrentIndex]) {
-                            const trackToLoad = validTracks[validCurrentIndex];
-                            const loadResult = await this.integrations.loadTrack(trackToLoad.filePath);
-                            if (loadResult) {
-                                if (position > 0) {
-                                    const setPositionResult = await this.integrations.setPosition(position);
-                                    console.log('App: setPosition 结果:', setPositionResult);
-                                }
-
-                                if (resolveAutoplay(settings)) {
-                                    setTimeout(async () => {
-                                        await this.integrations.play();
-                                    }, 1000);
-                                }
-                            }
-                        }
-                    } else {
-                        console.warn('⚠️ App: 播放列表中没有有效歌曲');
-                        if (resolveAutoplay(settings)) {
-                            await this.autoplayFirstTrack();
-                        }
-                    }
-                } else if (currentTrack) {
-                    console.log('💾 App: 恢复单个歌曲（兼容模式）:', currentTrack.title);
-                    const loadResult = await this.integrations.loadTrack(currentTrack.filePath);
+                if (validCurrentIndex >= 0 && validTracks[validCurrentIndex]) {
+                    const trackToLoad = validTracks[validCurrentIndex];
+                    const loadResult = await this.integrations.loadTrack(trackToLoad.filePath);
                     if (loadResult) {
                         if (position > 0) {
-                            await this.integrations.setPosition(position);
+                            const setPositionResult = await this.integrations.setPosition(position);
+                            console.log('App: setPosition 结果:', setPositionResult);
                         }
-                        if (resolveAutoplay(settings)) {
+
+                        if (shouldAutoplay) {
                             setTimeout(async () => {
                                 await this.integrations.play();
                             }, 1000);
                         }
                     }
-                } else {
-                    console.warn('⚠️ App: 没有保存的播放信息');
-                    if (resolveAutoplay(settings)) {
-                        await this.autoplayFirstTrack();
+                }
+                return;
+            }
+
+            if (currentTrack) {
+                console.log('💾 App: 恢复单个歌曲（兼容模式）:', currentTrack.title);
+                const loadResult = await this.integrations.loadTrack(currentTrack.filePath);
+                if (loadResult) {
+                    if (position > 0) {
+                        await this.integrations.setPosition(position);
+                    }
+                    if (shouldAutoplay) {
+                        setTimeout(async () => {
+                            await this.integrations.play();
+                        }, 1000);
                     }
                 }
-            } else if (resolveAutoplay(settings)) {
-                console.log('▶️ App: 仅启用自动播放，播放第一首歌曲');
-                await this.autoplayFirstTrack();
-            } else {
-                console.log('ℹ️ App: 未启用自动播放或记住播放位置');
+                return;
             }
+
+            console.warn('⚠️ App: 上次记录没有可恢复的播放信息，保持空队列');
         } catch (error) {
             console.error('❌ App: 恢复播放状态失败:', error);
         }
     }
 
+    /**
+     * 从曲库第一首开始播放。
+     *
+     * 仅供显式入口使用（例如用户主动触发的「播放第一首」），启动恢复流程不再调用：
+     * 没有上次记录时启动应当保持空队列，由用户自己选歌。
+     */
     async autoplayFirstTrack(): Promise<void> {
         setTimeout(async () => {
             const tracks = await this.integrations.getLibraryTracks();

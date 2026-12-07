@@ -481,6 +481,18 @@
   }
 }
 
+// ── 歌词页右键菜单 ────────────────────────────────────────────────────
+// 复用全局 .context-menu / .context-menu-item，只补层级：菜单挂在 body 下，
+// 要高过 .lyrics-page(z-index:1000) 才能盖住歌词页。
+.lyrics-context-menu {
+  z-index: 10050;
+  min-width: 0;
+
+  .context-menu-item span {
+    white-space: nowrap;
+  }
+}
+
 // 歌词行：当前行 = 加粗 + 主色 + 轻微放大；非当前行 62% 不透明
 .lyrics-line {
   margin: 2px 0;
