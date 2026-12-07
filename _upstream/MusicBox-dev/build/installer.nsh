@@ -107,6 +107,26 @@ FunctionEnd
   ; 卸载器上下文时炸成"unknown variable"。
   !ifndef BUILD_UNINSTALLER
     StrCpy $mbDefaultDir "$INSTDIR"
+
+    ; ---- 兼容 ≤0.2.13 的旧安装 ----
+    ; electron-builder 的 install section 会在复制新文件之前调用「旧卸载器」
+    ; （uninstallOldVersion → 读注册表 UninstallString）。0.2.13 及更早的卸载器
+    ; 会把 MusicBoxData 暂存到 $INSTDIR\..\HARMONIC-preserve；如果该目录里有上次
+    ; 升级留下的残留，Rename 会失败，旧卸载器就弹「无法暂存用户数据」并中止整个
+    ; 升级（2026-12-07 实测：E:\HARMONIC-preserve\MusicBoxData 已存在）。
+    ;
+    ; 新版已经是覆盖式更新（customRemoveFiles 只删代码、数据原地保留），根本不需要
+    ; 旧卸载器。这里先删掉旧版的卸载注册表项，让模板读不到 UninstallString 而跳过它；
+    ; 旧程序文件由新安装包同名覆盖，MusicBoxData / runtime 原样保留。
+    ;
+    ; 注意：只在旧键存在时删，删完新安装会重新写入自己的卸载信息；如果用户中途取消，
+    ; 旧版本的卸载记录会丢失，但程序文件仍在（可重新运行本安装包覆盖安装）。
+    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_APP_KEY}"
+    !ifdef UNINSTALL_REGISTRY_KEY_2
+      DeleteRegKey HKLM "${UNINSTALL_REGISTRY_KEY_2}"
+      DeleteRegKey HKCU "${UNINSTALL_REGISTRY_KEY_2}"
+    !endif
   !endif
 !macroend
 
