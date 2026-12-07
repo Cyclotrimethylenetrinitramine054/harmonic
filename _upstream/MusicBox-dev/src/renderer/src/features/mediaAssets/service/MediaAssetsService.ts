@@ -108,6 +108,28 @@ export class MediaAssetsService {
         return await lyricsGateway.saveToLocal(lyricsDir, title, artist, album, content, format);
     }
 
+    /** 手动指定歌词：复制进 <lyricsDir>/manual/ 并登记 manual 索引 */
+    async importLyricsFile(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string,
+        sourcePath: string,
+        format = ''
+    ): Promise<LocalLyricsFileResult> {
+        return await lyricsGateway.importFile(lyricsDir, title, artist, album, sourcePath, format);
+    }
+
+    /** 查询手动指定的歌词（manual 索引命中才返回） */
+    async getManualLyrics(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string
+    ): Promise<LocalLyricsFileResult> {
+        return await lyricsGateway.getManualLyrics(lyricsDir, title, artist, album);
+    }
+
     async getEmbeddedLyrics(filePath: string): Promise<EmbeddedLyricsResult> {
         return await lyricsGateway.getEmbedded(filePath);
     }

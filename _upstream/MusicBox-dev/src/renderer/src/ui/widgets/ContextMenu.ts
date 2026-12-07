@@ -18,6 +18,7 @@ class ContextMenu extends Component {
     private addToCustomPlaylistItem!: HTMLElement;
     private editInfoItem!: HTMLElement;
     private changeCoverItem!: HTMLElement;
+    private setLyricsItem!: HTMLElement | null;
     private deleteItem!: HTMLElement;
     private batchDeleteItem!: HTMLElement;
     private batchDeleteLabel!: HTMLElement;
@@ -52,6 +53,9 @@ class ContextMenu extends Component {
         this.editInfoItem.style.display = isMulti ? 'none' : '';
         if (this.changeCoverItem) {
             this.changeCoverItem.style.display = isMulti ? 'none' : '';
+        }
+        if (this.setLyricsItem) {
+            this.setLyricsItem.style.display = isMulti ? 'none' : '';
         }
         this.deleteItem.style.display = isMulti ? 'none' : '';
         this.batchDeleteItem.style.display = isMulti ? '' : 'none';
@@ -97,6 +101,7 @@ class ContextMenu extends Component {
         this.addToCustomPlaylistItem = this.element.querySelector('#context-add-to-custom-playlist') as HTMLElement;
         this.editInfoItem = this.element.querySelector('#context-edit-info') as HTMLElement;
         this.changeCoverItem = this.element.querySelector('#context-change-cover') as HTMLElement;
+        this.setLyricsItem = this.element.querySelector('#context-set-lyrics') as HTMLElement | null;
         this.deleteItem = this.element.querySelector('#context-delete') as HTMLElement;
         this.batchDeleteItem = this.element.querySelector('#context-batch-delete') as HTMLElement;
         this.batchDeleteLabel = this.element.querySelector('#context-batch-delete-label') as HTMLElement;
@@ -126,6 +131,13 @@ class ContextMenu extends Component {
         if (this.changeCoverItem) {
             this.addEventListenerManaged(this.changeCoverItem, 'click', () => {
                 this.emit('changeCover', {track: this.currentTrack, index: this.currentIndex});
+                this.hide();
+            });
+        }
+
+        if (this.setLyricsItem) {
+            this.addEventListenerManaged(this.setLyricsItem, 'click', () => {
+                this.emit('setLyrics', {track: this.currentTrack, index: this.currentIndex});
                 this.hide();
             });
         }

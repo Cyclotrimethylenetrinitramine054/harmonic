@@ -1,4 +1,5 @@
 import {cacheManager} from '@/shared/cache';
+import {updateNotificationService} from './UpdateNotificationService';
 import {windowShellService} from './WindowShellService';
 
 interface WindowSizeCache {
@@ -51,6 +52,9 @@ export class MiniModeWindowService {
         if (!result.success) {
             throw new Error(result.error || '设置迷你模式窗口状态失败');
         }
+
+        // 迷你窗口只有 400×145，更新提示 toast 会铺满整窗，进入前先收掉
+        updateNotificationService.dismissAll();
 
         this.active = true;
         this.startResizeGuard();

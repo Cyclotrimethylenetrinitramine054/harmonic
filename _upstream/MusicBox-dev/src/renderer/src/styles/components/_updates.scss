@@ -229,6 +229,11 @@
   }
 }
 
+/* 迷你模式窗口仅 400×145，toast 最小宽度 360px 会铺满整窗：兜底强制隐藏 */
+body.mini-mode .update-notification-toast {
+  display: none !important;
+}
+
 .update-toast-content {
   padding: var(--spacing-lg);
 }

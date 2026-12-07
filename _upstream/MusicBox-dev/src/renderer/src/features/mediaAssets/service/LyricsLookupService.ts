@@ -3,7 +3,28 @@ import {networkRequestClient} from '@/shared/network';
 import type {LyricLine, LyricsFormat, LyricsResult, NetworkLyricsSearchResult} from '@api/types';
 import {embeddedLyricsManager} from './EmbeddedLyricsManager';
 import {localLyricsManager} from './LocalLyricsManager';
+import {getLyricsSourceSettings} from './lyricsSourceStore';
 import {ttmlParser} from './TTMLParser';
+
+export interface LyricsTemplateValues {
+    title: string;
+    artist: string;
+    album: string;
+    index: number;
+}
+
+/**
+ * 把自定义歌词源模板里的占位符替换成 URL 编码后的值。
+ * `{t}` 歌名、`{a}` 艺术家、`{al}` 专辑、`{n}` 数量（歌词查询固定取 1，与封面源语义一致）。
+ */
+export function applyLyricsTemplate(template: string, values: LyricsTemplateValues): string {
+    const encode = (value: string): string => encodeURIComponent(value.trim());
+    return template
+        .replace(/\{t\}/gi, encode(values.title))
+        .replace(/\{a\}/gi, encode(values.artist))
+        .replace(/\{al\}/gi, encode(values.album))
+        .replace(/\{n\}/gi, encodeURIComponent('1'));
+}
 
 export class LyricsLookupService {
     private readonly lyricsRequestLock = new Set<string>();
@@ -24,6 +45,12 @@ export class LyricsLookupService {
         console.log(`📝 Lyrics: 获取歌词: ${title} - ${artist}${filePath ? ` (${filePath})` : ''}`);
 
         try {
+            // 用户手动指定的歌词优先级最高：既然是自己挑的文件，就不该被内嵌歌词盖掉
+            const manualLyrics = await this.getManualLyrics(title, artist, album);
+            if (manualLyrics) {
+                return manualLyrics;
+            }
+
             if (filePath) {
                 const embeddedLyrics = await this.getEmbeddedLyrics(filePath);
                 if (embeddedLyrics.success) {
@@ -36,16 +63,35 @@ export class LyricsLookupService {
                 return localLyrics;
             }
 
-            const ttmlLyrics = await this.getNetworkTTMLLyrics(title, artist, album);
-            if (ttmlLyrics.success && ttmlLyrics.content) {
-                await this.saveLyricsToLocal(title, artist, album, ttmlLyrics.content, 'ttml');
-                return ttmlLyrics;
+            const sourceSettings = getLyricsSourceSettings();
+            console.log(
+                `🔧 Config: 歌词搜索源: 自定义=${sourceSettings.custom.length}个, TTML=${sourceSettings.ttml ? '开' : '关'}, LRC=${sourceSettings.lrc ? '开' : '关'}`
+            );
+
+            const customLyrics = await this.getNetworkCustomLyrics(title, artist, album, sourceSettings.custom);
+            if (customLyrics.success && customLyrics.content) {
+                await this.saveLyricsToLocal(title, artist, album, customLyrics.content, customLyrics.format ?? 'lrc');
+                return customLyrics;
             }
 
-            const lrcLyrics = await this.getNetworkLRCLyrics(title, artist, album);
-            if (lrcLyrics.success && lrcLyrics.content) {
-                await this.saveLyricsToLocal(title, artist, album, lrcLyrics.content, 'lrc');
-                return lrcLyrics;
+            if (sourceSettings.ttml) {
+                const ttmlLyrics = await this.getNetworkTTMLLyrics(title, artist, album);
+                if (ttmlLyrics.success && ttmlLyrics.content) {
+                    await this.saveLyricsToLocal(title, artist, album, ttmlLyrics.content, 'ttml');
+                    return ttmlLyrics;
+                }
+            } else {
+                console.log('🔧 Config: 已关闭 TTML 源，跳过');
+            }
+
+            if (sourceSettings.lrc) {
+                const lrcLyrics = await this.getNetworkLRCLyrics(title, artist, album);
+                if (lrcLyrics.success && lrcLyrics.content) {
+                    await this.saveLyricsToLocal(title, artist, album, lrcLyrics.content, 'lrc');
+                    return lrcLyrics;
+                }
+            } else {
+                console.log('🔧 Config: 已关闭 LRC 源，跳过');
             }
 
             return {success: false, error: '未找到歌词'};
@@ -58,6 +104,43 @@ export class LyricsLookupService {
             };
         } finally {
             this.lyricsRequestLock.delete(lyricsKey);
+        }
+    }
+
+    /**
+     * 查询用户手动指定的歌词（<歌词目录>/manual/ 下的索引）。
+     * 命中时优先于内嵌歌词返回；未命中/读取失败返回 null，继续原有查找流程。
+     */
+    private async getManualLyrics(title: string, artist: string, album: string): Promise<LyricsResult | null> {
+        try {
+            const manual = await localLyricsManager.getManualLyrics(title, artist, album);
+            if (!manual || !manual.success || !manual.content) {
+                return null;
+            }
+
+            console.log(`✅ Success: 命中手动指定的歌词文件 ${manual.fileName || ''}`);
+            if (manual.format === 'ttml') {
+                return {
+                    success: true,
+                    content: manual.content,
+                    format: 'ttml',
+                    source: 'local',
+                    filePath: manual.filePath,
+                    fileName: manual.fileName
+                };
+            }
+
+            return {
+                success: true,
+                lrc: manual.content,
+                format: 'lrc',
+                source: 'local',
+                filePath: manual.filePath,
+                fileName: manual.fileName
+            };
+        } catch (error) {
+            console.warn('⚠️ LyricsLookupService: 手动歌词查询失败，继续默认流程:', error);
+            return null;
         }
     }
 
@@ -291,12 +374,73 @@ export class LyricsLookupService {
         }
     }
 
+    /**
+     * 按用户配置的模板逐个请求自定义歌词源，返回第一个能解析出歌词行的结果。
+     * 模板为空时不发任何请求，直接返回失败。
+     */
+    async getNetworkCustomLyrics(
+        title: string,
+        artist: string,
+        album = '',
+        templates: string[] = getLyricsSourceSettings().custom
+    ): Promise<LyricsResult> {
+        const candidates = templates
+            .map(template => template.trim())
+            .filter(template => template.length > 0);
+
+        if (candidates.length === 0) {
+            return {success: false, error: '未配置自定义歌词源'};
+        }
+
+        console.log(`🌐 Network: 尝试自定义歌词源 (共${candidates.length}个): ${title} - ${artist}`);
+
+        for (let index = 0; index < candidates.length; index++) {
+            const template = candidates[index];
+            const url = applyLyricsTemplate(template, {title, artist, album, index: index + 1});
+
+            try {
+                console.log(`🌐 Network: 自定义歌词源 #${index + 1}: ${url}`);
+                const response = await networkRequestClient.fetchWithRetry(url, {
+                    timeout: 8000,
+                    maxRetries: 1
+                });
+                const lyricsText = await this.readCustomSourceContent(response);
+
+                if (!lyricsText) {
+                    console.warn(`⚠️ LyricsLookupService: 自定义歌词源 #${index + 1} 没有可用歌词内容`);
+                    continue;
+                }
+
+                const format: LyricsFormat = ttmlParser.isValidTTML(lyricsText) ? 'ttml' : 'lrc';
+                if (this.parse(lyricsText, format).length === 0) {
+                    console.warn(`⚠️ LyricsLookupService: 自定义歌词源 #${index + 1} 返回的内容不是 LRC/TTML`);
+                    continue;
+                }
+
+                console.log(`✅ Success: 自定义歌词源 #${index + 1} 命中`);
+                return {
+                    success: true,
+                    content: lyricsText,
+                    format,
+                    // LyricsSource 类型只有内置来源，自定义源按解析格式归入网络来源
+                    source: format === 'ttml' ? 'network-ttml' : 'network-lrc',
+                    data: {template, url}
+                };
+            } catch (error) {
+                this.logError(`自定义歌词源 #${index + 1} 请求失败`, error);
+            }
+        }
+
+        return {success: false, error: '自定义歌词源未找到歌词'};
+    }
+
     async getNetworkLRCLyrics(title: string, artist: string, album = ''): Promise<LyricsResult> {
         try {
             console.log(`🌐 Network: 尝试网络获取LRC歌词: ${title}`);
             const params = new URLSearchParams();
+            // 默认 LRC 源按歌名搜索命中率最高；同时带上艺术家常常直接搜不到，所以只在没有歌名时才用艺术家
             if (title) params.append('title', title);
-            if (artist) params.append('artist', artist);
+            if (!title && artist) params.append('artist', artist);
             if (album) params.append('album', album);
 
             const url = `https://api.lrc.cx/lyrics?${params.toString()}`;
@@ -380,6 +524,91 @@ export class LyricsLookupService {
         }
 
         return this.parseLRC(lyricsText);
+    }
+
+    /**
+     * 读取自定义源的响应：JSON 就从中抽歌词字符串，否则当纯文本。
+     * 返回 null 表示这个源没有可用内容。
+     */
+    private async readCustomSourceContent(response: Response): Promise<string | null> {
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        const raw = await response.text();
+        const text = raw.trim();
+
+        if (!text) {
+            return null;
+        }
+
+        // Content-Type 不可靠时按首字符兜底；LRC 以 [ 开头会走 JSON.parse 失败再退回纯文本
+        const looksLikeJson = contentType.includes('json') || text.startsWith('{') || text.startsWith('[');
+        if (!looksLikeJson) {
+            return text;
+        }
+
+        try {
+            const payload = JSON.parse(text) as unknown;
+            return this.extractLyricsFromJson(payload);
+        } catch {
+            return text;
+        }
+    }
+
+    /** 递归找 lrc / lyrics / lyric / content 字段（先按字段名优先，再按内容像不像歌词兜底） */
+    private extractLyricsFromJson(payload: unknown): string | null {
+        const candidates = this.collectJsonStrings(payload, 0, []);
+        for (const candidate of candidates) {
+            if (this.isLikelyLyrics(candidate)) {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * 收集 JSON 里的字符串值。对象里优先走 lrc / lyrics / lyric / content 这些键，
+     * 保证 `{data: {lrc: "..."}, other: "..."}` 这种结构先看到 lrc。
+     */
+    private collectJsonStrings(node: unknown, depth: number, output: string[]): string[] {
+        if (depth > 6 || node === null || node === undefined) {
+            return output;
+        }
+
+        if (typeof node === 'string') {
+            const trimmed = node.trim();
+            if (trimmed) output.push(trimmed);
+            return output;
+        }
+
+        if (typeof node !== 'object') {
+            return output;
+        }
+
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                this.collectJsonStrings(item, depth + 1, output);
+            }
+            return output;
+        }
+
+        const record = node as Record<string, unknown>;
+        const keys = Object.keys(record);
+        const preferredKeys = keys.filter(key => ['lrc', 'lyrics', 'lyric', 'content'].includes(key.toLowerCase()));
+        const otherKeys = keys.filter(key => !preferredKeys.includes(key));
+
+        for (const key of [...preferredKeys, ...otherKeys]) {
+            this.collectJsonStrings(record[key], depth + 1, output);
+        }
+
+        return output;
+    }
+
+    /** 粗判一段字符串是不是带时间轴的歌词（LRC 的 [mm:ss.xx] 或 TTML） */
+    private isLikelyLyrics(value: string): boolean {
+        const text = value.trim();
+        if (!text) return false;
+        if (ttmlParser.isValidTTML(text)) return true;
+        return /\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?]/.test(text);
     }
 
     private async saveLyricsToLocal(

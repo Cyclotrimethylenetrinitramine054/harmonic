@@ -65,6 +65,12 @@ class LocalLyricsManager {
             }
             console.log(`🔍 LocalLyricsManager: 搜索本地歌词 - ${title} by ${artist}`);
 
+            // 手动指定的歌词优先级最高：用户自己挑过的文件，比目录扫描猜出来的更可信
+            const manualResult = await this.getManualLyrics(title, artist, album, cacheKey);
+            if (manualResult) {
+                return manualResult;
+            }
+
             // 优先搜索TTML格式歌词
             const ttmlResult = await mediaAssetsService.searchLocalLyrics(
                 this.lyricsDirectory, title, artist, album, '.ttml'
@@ -125,6 +131,62 @@ class LocalLyricsManager {
         } catch (error) {
             console.error('❌ LocalLyricsManager: 获取本地歌词失败:', error);
             return {success: false, error: error instanceof Error ? error.message : String(error)};
+        }
+    }
+
+    /**
+     * 查询手动指定的歌词文件（<歌词目录>/manual/ 索引，由主进程维护）
+     * @param {string} title - 歌曲标题
+     * @param {string} artist - 艺术家
+     * @param {string} album - 专辑名称
+     * @param {string} cacheKey - 缓存键
+     * @returns {Promise<LocalLyricsResult|null>} 命中返回结果；未命中或读不到返回 null（继续走目录扫描）
+     */
+    async getManualLyrics(
+        title: string,
+        artist: string,
+        album = '',
+        cacheKey?: string
+    ): Promise<LocalLyricsResult | null> {
+        if (!this.lyricsDirectory) {
+            return null;
+        }
+
+        const resolvedCacheKey = cacheKey || this.generateCacheKey(title, artist, album);
+
+        try {
+            const manualResult = await mediaAssetsService.getManualLyrics(
+                this.lyricsDirectory, title, artist, album
+            );
+            if (!manualResult.success || !manualResult.filePath) {
+                return null;
+            }
+
+            const readResult = await mediaAssetsService.readLocalLyricsFile(manualResult.filePath);
+            if (!readResult.success) {
+                console.warn(`⚠️ LocalLyricsManager: 手动指定的歌词读取失败 - ${manualResult.fileName || manualResult.filePath}`);
+                return null;
+            }
+
+            const format: LyricsFormat = (manualResult.fileName || manualResult.filePath)
+                .toLowerCase()
+                .endsWith('.ttml')
+                ? 'ttml'
+                : 'lrc';
+            const result: LocalLyricsResult = {
+                success: true,
+                content: this.validateAndCleanLyrics(readResult.content),
+                format,
+                source: 'local',
+                filePath: manualResult.filePath,
+                fileName: manualResult.fileName
+            };
+            this.setCache(resolvedCacheKey, result);
+            console.log(`✅ LocalLyricsManager: 命中手动指定歌词 - ${manualResult.fileName}`);
+            return result;
+        } catch (error) {
+            console.warn('⚠️ LocalLyricsManager: 手动歌词查询失败，回退目录扫描:', error);
+            return null;
         }
     }
 

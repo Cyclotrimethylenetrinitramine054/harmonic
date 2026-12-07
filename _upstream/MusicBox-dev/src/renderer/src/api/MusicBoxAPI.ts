@@ -13,6 +13,7 @@ import {bindRadioExploreSlider, subscribeRadioExplore} from '@/features/radio/ra
 import {bindAnalysisButton} from '@/features/radio/AnalysisButtonController';
 import {bindCoverContextMenu} from '@/features/radio/CoverContextMenuBinder';
 import {bindCoverSourceSettings} from '@/features/radio/coverSourceStore';
+import {bindLyricsSourceSettings} from '@/features/mediaAssets/service/lyricsSourceStore';
 import {bindDownloadSourcesSettings} from '@/features/downloads';
 import {libraryDataService} from '@/features/library/service/LibraryDataService';
 import {DesktopLyricsSync} from '@/features/desktopLyrics/service/DesktopLyricsSync';
@@ -74,6 +75,8 @@ export class MusicBoxAPI extends EventEmitter {
         bindCoverContextMenu();
         // 设置页「封面搜索源」分组
         bindCoverSourceSettings();
+        // 设置页「歌词源」分组（TTML / LRC / 自定义模板）
+        bindLyricsSourceSettings();
         // 设置页「下载源」分组（MusicFree 插件）
         bindDownloadSourcesSettings();
         subscribeRadioExplore(() => {

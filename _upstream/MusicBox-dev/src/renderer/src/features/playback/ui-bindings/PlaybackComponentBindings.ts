@@ -1,6 +1,7 @@
 import type {Track} from "@api/types/track";
 import {openCoverSearchDialog} from "@ui/modals/CoverSearchDialog";
 import {applyCoverUpdate} from '@/features/radio/CoverContextMenuBinder';
+import {importLyricsForTrack} from '@/features/mediaAssets/service/LyricsFileImportService';
 
 interface ComponentEventSource {
     on(event: string, handler: (...args: any[]) => void | Promise<void>): void;
@@ -132,5 +133,10 @@ export function bindPlaybackComponentEvents({
         if (current && current.filePath === track.filePath) {
             await components.player.updateTrackInfo(current);
         }
+    });
+
+    // 指定歌词文件：复制进 <歌词目录>/manual/ 并登记索引（优先级高于目录扫描）
+    components.contextMenu.on('setLyrics', async ({track}: ContextMenuPayload) => {
+        await importLyricsForTrack(track);
     });
 }

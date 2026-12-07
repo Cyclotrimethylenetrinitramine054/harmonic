@@ -1,5 +1,6 @@
 import type {AppComponentPort, AppNotificationPort} from "@/app/runtime/AppRuntimePorts";
 import type {ComponentMap} from "@/app/runtime/components/ComponentTypes";
+import type {LyricsTrack} from "@ui/widgets/lyrics/LyricsTypes";
 import type {AppUIPorts} from "@/app/runtime/ui/AppUIPorts";
 import {updateNotificationService} from "@/features/appShell/service";
 import {playbackUiStateService} from "@/features/playback/service/PlaybackUiStateService";
@@ -134,6 +135,20 @@ export class ComponentEventBinder {
             }
         });
         this.pageBindings.setupComponentEvents();
+
+        // 手动指定歌词后，歌词页按曲目路径缓存了「上一次加载结果」，只改数据不会重绘。
+        // LyricsFileImportService 会广播 lyrics:reload；这里负责让歌词页重新加载一次。
+        document.addEventListener('lyrics:reload', (event) => {
+            const lyrics = this.components.lyrics;
+            if (!lyrics) return;
+
+            const track = (event as CustomEvent<{ track?: LyricsTrack }>).detail?.track ?? null;
+            if (lyrics.isVisible && track) {
+                void lyrics.reloadLyrics(track);
+            } else {
+                lyrics.resetLyricsCache();
+            }
+        });
     }
 
     setupComponentEvents(componentName: ComponentEventName | null = null): void {

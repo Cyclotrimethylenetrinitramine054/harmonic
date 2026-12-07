@@ -351,6 +351,12 @@
                 </svg>
                 <span>更换封面</span>
             </div>
+            <div class="context-menu-item" id="context-set-lyrics">
+                <svg class="icon" viewBox="0 0 24 24">
+                    <path d="M3,5H21V7H3V5M3,9H21V11H3V9M3,13H15V15H3V13M3,17H15V19H3V17Z"/>
+                </svg>
+                <span>指定歌词文件</span>
+            </div>
             <div class="context-menu-item" id="context-delete">
                 <svg class="icon" viewBox="0 0 24 24">
                     <path d="M19,4H15.5L14.5,3H9.5L8.5,4H5V6H19M6,19A2,2 0 0,0 8,21H16A2,2 0 0,0 18,19V7H6V19Z"/>
@@ -764,6 +770,50 @@
                             <div class="item-control">
                                 <input type="color" class="color-picker" id="lyrics-highlight-color" value="#335eea">
                                 <span class="color-value" id="lyrics-highlight-color-value">#335eea</span>
+                            </div>
+                        </div>
+
+                        <!-- 歌词搜索源：与「封面搜索源」同构，走 localStorage，主进程无需改 -->
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">歌词源：TTML（逐字）</label>
+                                <p class="item-description">按歌名搜索逐字歌词库；关闭后不再请求该接口</p>
+                            </div>
+                            <div class="item-control">
+                                <div class="toggle-switch">
+                                    <input type="checkbox" id="lyrics-src-ttml" class="toggle-input" checked>
+                                    <label for="lyrics-src-ttml" class="toggle-label"></label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">歌词源：LRC（逐行）</label>
+                                <p class="item-description">按歌名 / 专辑搜索普通 LRC 歌词；关闭后不再请求该接口</p>
+                            </div>
+                            <div class="item-control">
+                                <div class="toggle-switch">
+                                    <input type="checkbox" id="lyrics-src-lrc" class="toggle-input" checked>
+                                    <label for="lyrics-src-lrc" class="toggle-label"></label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">自定义歌词源</label>
+                                <p class="item-description">
+                                    每行一个 URL 模板，<code>{t}</code>=标题、<code>{a}</code>=艺术家、
+                                    <code>{al}</code>=专辑、<code>{n}</code>=数量。接口返回纯文本歌词或含
+                                    <code>lrc</code> / <code>lyrics</code> 字段的 JSON 均可；自定义源优先于内置源。
+                                    请只填写你有权使用的接口。
+                                </p>
+                            </div>
+                            <div class="item-control" style="min-width: 320px;">
+                                <textarea id="lyrics-src-custom" class="form-input" rows="3"
+                                          placeholder="https://example.com/lyrics?title={t}&amp;album={al}"
+                                          style="width: 100%; resize: vertical; font-family: monospace; font-size: 12px;"></textarea>
                             </div>
                         </div>
                     </div>

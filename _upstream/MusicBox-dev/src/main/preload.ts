@@ -457,6 +457,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
         saveToLocal: (lyricsDir: string, title: string, artist: string, album: string, content: string, format: string) =>
             ipcRenderer.invoke('lyrics:saveToLocal', lyricsDir, title, artist, album, content, format),
 
+        // 手动指定歌词：复制到 <歌词目录>/manual/ 并登记索引
+        importFile: (lyricsDir: string, title: string, artist: string, album: string, sourcePath: string, format?: string) =>
+            ipcRenderer.invoke('lyrics:importFile', lyricsDir, title, artist, album, sourcePath, format),
+        getManualLyrics: (lyricsDir: string, title: string, artist: string, album: string) =>
+            ipcRenderer.invoke('lyrics:getManualLyrics', lyricsDir, title, artist, album),
+
         // 内嵌歌词
         getEmbedded: (filePath: string) => ipcRenderer.invoke('lyrics:getEmbedded', filePath),
     },

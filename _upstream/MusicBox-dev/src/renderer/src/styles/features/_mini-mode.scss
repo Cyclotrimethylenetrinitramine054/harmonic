@@ -1,4 +1,4 @@
-﻿// 迷你模式样式
+// 迷你模式样式
 body.mini-mode {
   // 隐藏所有非播放器元素
   #navbar,
@@ -18,7 +18,10 @@ body.mini-mode {
   .app {
     grid-template-areas: "player";
     grid-template-rows: 1fr;
-    grid-template-columns: 1fr;
+    // 必须是 minmax(0, 1fr)：1fr 等价于 minmax(auto, 1fr)，而单行歌词是 nowrap，
+    // 它的 min-content（一整句的宽度）会把轨道撑到 700px 以上，播放器整体溢出 400px
+    // 窗口后被 .app 的 overflow:hidden 从右缘裁掉 —— 表现就是「歌词只剩一半」。
+    grid-template-columns: minmax(0, 1fr);
     height: 145px;
     overflow: hidden;
   }
@@ -30,6 +33,8 @@ body.mini-mode {
     display: flex;
     flex-direction: column;
     padding: 0;
+    // 网格项默认 min-width:auto 同样会按 min-content 撑破 400px 窗口，显式归零
+    min-width: 0;
     backdrop-filter: blur(20px);
     background: linear-gradient(135deg,
             rgba(var(--mini-mode-bg-color, 60, 80, 120), 0.85),
@@ -39,16 +44,20 @@ body.mini-mode {
     -webkit-app-region: drag;
 
     // 主区域（封面+信息+歌词）
+    // 400px 窗口里要同时放 封面 / 曲目信息 / 走带按钮 / 歌词，实测预算：
+    // 24（左右留白）+ 16（两处 gap）+ 154（封面 64 + 间距 6 + 信息 84）+ 84（按钮）+ 122（歌词）
+    // 若留白/间距维持 16px，歌词只剩个位数宽度，所以这里统一收紧。
     .controls {
       flex: 1;
       display: flex;
       flex-direction: row;
       align-items: center;
       justify-content: center;
-      padding: 2px 16px 0;
+      padding: 2px 12px 0;
       transition: all 0.3s ease;
-      gap: 16px;
+      gap: 8px;
       position: relative;
+      min-width: 0;
     }
 
     // 左侧：封面和歌曲信息
@@ -71,8 +80,9 @@ body.mini-mode {
 
     // 封面
     .track-cover-container {
-      width: 70px;
-      height: 70px;
+      // 展开态从 70 收到 64：这一档省出的 6px 直接给歌词
+      width: 64px;
+      height: 64px;
       flex-shrink: 0;
       cursor: pointer;
       transition: all 0.3s ease;
@@ -90,7 +100,9 @@ body.mini-mode {
     .track-info {
       flex: 0 0 auto;
       min-width: 0;
-      width: 120px;
+      // 120 → 84：迷你窗口只有 400px，曲目信息让出 36px 给歌词，两行仍然各自省略号
+      width: 84px;
+      margin-left: 6px;
       transition: opacity 0.3s ease, transform 0.3s ease, width 0.3s ease;
     }
 
@@ -117,9 +129,13 @@ body.mini-mode {
     // 迷你模式歌词显示
     .mini-mode-lyrics {
       flex: 1;
-      min-width: 0;
+      // 至少留 120px：长句只在盒子内部省略（ellipsis），不再被窗口右缘裁掉半句
+      min-width: 120px;
       text-align: center;
       font-size: var(--mini-mode-font-size, 14px);
+      // 显式锁 1.5 倍行高：字号可在 12~20px 间调，行盒始终 18~30px，不会被 135px 的
+      // .controls 垂直裁切（原先靠 body 继承，父级一改就会裁字）
+      line-height: 1.5;
       color: var(--mini-mode-font-color, rgba(255, 255, 255, 0.9));
       padding: 0 12px;
       overflow: hidden;
@@ -172,6 +188,7 @@ body.mini-mode {
     }
 
     // 中间：播放控制
+    // 走带按钮组 106 → 84（24 + 28 + 24 + 两处 4px gap），省下的 22px 全部给歌词
     .middle-control-buttons {
       flex: 0 0 auto;
       opacity: 1;
@@ -180,7 +197,7 @@ body.mini-mode {
 
       .container {
         display: flex;
-        gap: 8px;
+        gap: 4px;
         padding: 0;
       }
 
@@ -190,11 +207,11 @@ body.mini-mode {
 
       .button-icon {
         margin: 0;
-        padding: 6px;
+        padding: 4px;
       }
 
       #play-pause-btn {
-        padding: 8px;
+        padding: 5px;
       }
     }
 
@@ -246,15 +263,20 @@ body.mini-mode.mini-mode-collapsed {
     }
 
     // 隐藏歌曲信息
+    // width:0 + overflow:hidden 已经让它在 flex 里实测占 0 宽（overflow 非 visible 时
+    // 自动最小尺寸为 0），这里只需清掉 margin-left，避免收起态封面被顶偏 3px
     .track-info {
       opacity: 0;
       width: 0;
       min-width: 0;
+      margin-left: 0;
       overflow: hidden;
       transform: translateX(-10px);
     }
 
     // 隐藏播放控制
+    // 同理：width:0 后实测 clientWidth = 0，按钮组不再吃宽度；
+    // 保留宽度过渡（而不是 display:none）以维持现有的淡出动画
     .middle-control-buttons {
       opacity: 0;
       width: 0;

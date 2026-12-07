@@ -160,6 +160,19 @@ class LyricsWidgetComposition {
         await this.trackInfoController.updateTrackInfo(track);
     }
 
+    /** 手动指定歌词后强制重载：清掉「同一曲目只加载一次」的缓存，再走一遍更新流程 */
+    async reloadLyrics(track: LyricsTrack | null): Promise<void> {
+        this.trackInfoController.reset();
+        this.lyricsLoader.reset();
+        await this.updateTrackInfo(track);
+    }
+
+    /** 歌词页没打开时只清缓存，下次 show 会重新加载 */
+    resetLyricsCache(): void {
+        this.trackInfoController.reset();
+        this.lyricsLoader.reset();
+    }
+
     async initializeControls(): Promise<void> {
         await this.playbackControls.initialize();
         this.renderController.setPlaying(playbackUiStateService.getState().isPlaying);

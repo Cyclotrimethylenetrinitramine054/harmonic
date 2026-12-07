@@ -175,6 +175,22 @@ export interface ElectronLyricsAPI {
         content: string,
         format: string
     ): Promise<{success: boolean; filePath?: string; fileName?: string; error?: string}>;
+    /** 手动指定歌词：把 sourcePath 复制进 <lyricsDir>/manual/ 并登记索引 */
+    importFile(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string,
+        sourcePath: string,
+        format?: string
+    ): Promise<{success: boolean; filePath?: string; fileName?: string; error?: string}>;
+    /** 查询手动指定的歌词（manual 索引命中才返回） */
+    getManualLyrics(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string
+    ): Promise<{success: boolean; filePath?: string; fileName?: string; error?: string}>;
     getEmbedded(filePath: string): Promise<{success: boolean; lyrics?: EmbeddedLyricsData; source?: string; error?: string}>;
 }
 

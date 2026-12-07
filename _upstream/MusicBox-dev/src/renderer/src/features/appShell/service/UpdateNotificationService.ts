@@ -1,10 +1,12 @@
-﻿import {type GitHubRelease, UpdateCheckError, updateService} from './UpdateService';
+import {type GitHubRelease, UpdateCheckError, updateService} from './UpdateService';
 import type {Result, Unsubscribe} from '@api/types/common';
 
 type ShowUpdateDetailsHandler = () => void;
 
 export class UpdateNotificationService {
     private readonly showUpdateDetailsHandlers = new Set<ShowUpdateDetailsHandler>();
+    /** 存活 toast 的自动移除定时器；dismissAll 时必须同步清空，避免对已移除节点二次处理 */
+    private readonly autoDismissTimers = new Set<ReturnType<typeof setTimeout>>();
     /** 启动期自动检查只跑一次，且全程静默（用户明确要求：失败不弹任何提示） */
     private autoCheckStarted = false;
 
@@ -46,6 +48,28 @@ export class UpdateNotificationService {
         return await updateService.openReleasePage(url);
     }
 
+    /**
+     * 关闭所有更新提示 toast，并同步清掉各自的自动移除定时器。
+     * 迷你模式窗口只有 400×145，而 toast 最小宽度就有 360px，会铺满整个迷你窗口，
+     * 所以进入迷你模式前必须先收掉（#update-modal 由 .modal-overlay 另行隐藏，不在此处理）。
+     */
+    dismissAll(): void {
+        this.autoDismissTimers.forEach(timer => {
+            clearTimeout(timer);
+        });
+        this.autoDismissTimers.clear();
+
+        const toasts = document.querySelectorAll<HTMLElement>('.update-notification-toast');
+        toasts.forEach(toast => {
+            toast.classList.remove('show');
+            toast.remove();
+        });
+
+        if (toasts.length > 0) {
+            console.debug('ℹ️ UpdateNotificationService: 已关闭全部更新提示 toast:', toasts.length);
+        }
+    }
+
     private showUpdateNotification(
         currentVersion: string,
         latestVersion: string,
@@ -79,7 +103,15 @@ export class UpdateNotificationService {
             </div>
         `;
 
+        let autoDismissTimer: ReturnType<typeof setTimeout> | null = null;
+
         const removeToast = () => {
+            if (autoDismissTimer !== null) {
+                clearTimeout(autoDismissTimer);
+                this.autoDismissTimers.delete(autoDismissTimer);
+                autoDismissTimer = null;
+            }
+
             if (!toastElement.parentNode) {
                 return;
             }
@@ -109,7 +141,9 @@ export class UpdateNotificationService {
         requestAnimationFrame(() => {
             toastElement.classList.add('show');
         });
-        setTimeout(removeToast, 8000);
+
+        autoDismissTimer = setTimeout(removeToast, 8000);
+        this.autoDismissTimers.add(autoDismissTimer);
     }
 }
 

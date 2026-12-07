@@ -51,6 +51,28 @@ class LyricsGateway extends ElectronNamespaceAdapter<'lyrics'> {
         return this.call('saveToLocal', lyricsDir, title, artist, album, content, format);
     }
 
+    /** 手动指定歌词：复制进 <lyricsDir>/manual/ 并登记 manual 索引 */
+    importFile(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string,
+        sourcePath: string,
+        format = ''
+    ): Promise<LocalLyricsFileResult> {
+        return this.call('importFile', lyricsDir, title, artist, album, sourcePath, format);
+    }
+
+    /** 查询手动指定的歌词（manual 索引命中才返回） */
+    getManualLyrics(
+        lyricsDir: string,
+        title: string,
+        artist: string,
+        album: string
+    ): Promise<LocalLyricsFileResult> {
+        return this.call('getManualLyrics', lyricsDir, title, artist, album);
+    }
+
     getEmbedded(filePath: string): Promise<EmbeddedLyricsResult> {
         return this.call('getEmbedded', filePath);
     }

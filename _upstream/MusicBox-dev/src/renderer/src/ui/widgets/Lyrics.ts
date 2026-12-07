@@ -113,6 +113,15 @@ class Lyrics extends Component {
         await this.composition.updateTrackInfo(track);
     }
 
+    /** 手动指定歌词后刷新：歌词页可见时立即重绘，否则只清缓存 */
+    async reloadLyrics(track: LyricsTrack | null): Promise<void> {
+        await this.composition.reloadLyrics(track);
+    }
+
+    resetLyricsCache(): void {
+        this.composition.resetLyricsCache();
+    }
+
     toggleFullscreen(): void {
         this.composition.toggleFullscreen();
     }
