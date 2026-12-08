@@ -19,7 +19,8 @@ import {
     getDownloadsBridge,
     pickDirectory,
     pickPluginFile,
-    readTextFile
+    readTextFile,
+    resolveWithQualityFallback
 } from './downloadBridge';
 import type {DownloadMediaItem, DownloadSourceInfo} from './types';
 
@@ -909,7 +910,7 @@ class DownloadsSettingsView {
         setButtonBusy(button, true, '下载中…', '下载');
         this.setStatus('🔄 正在解析直链…');
         try {
-            const resolved = await bridge.resolve({sourceId, mediaItem: item});
+            const resolved = await resolveWithQualityFallback(bridge, {sourceId, mediaItem: item});
             if (!resolved?.success || !resolved.url) {
                 const reason = resolved?.error || '插件没有返回可用直链';
                 this.setStatus(`❌ 解析失败：${reason}`);

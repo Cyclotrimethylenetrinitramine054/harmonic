@@ -12,8 +12,18 @@
  */
 
 import {showToast} from '@utils/index.js';
-import {describeError, getDownloadsBridge} from './downloadBridge';
-import type {DownloadMediaItem, DownloadSourceInfo} from './types';
+import {
+    describeError,
+    getDownloadsBridge,
+    probeMediaWithQualityFallback,
+    resolveWithQualityFallback
+} from './downloadBridge';
+import type {
+    DownloadMediaItem,
+    DownloadProbeResult,
+    DownloadResolveResult,
+    DownloadSourceInfo
+} from './types';
 
 const BLOCK_ID = 'online-search-block';
 const STYLE_ID = 'online-search-block-styles';
@@ -27,25 +37,14 @@ interface OnlineBridge {
         contentType?: string;
         error?: string;
     }>;
-    probeMedia?(payload: {sourceId: string; mediaItem: DownloadMediaItem; quality?: string}): Promise<{
-        success: boolean;
-        url?: string;
-        size?: number;
-        contentType?: string;
-        error?: string;
-    }>;
+    probeMedia?(payload: {sourceId: string; mediaItem: DownloadMediaItem; quality?: string}): Promise<DownloadProbeResult>;
     search(payload: {sourceId: string; keyword: string; page?: number}): Promise<{
         success: boolean;
         isEnd?: boolean;
         data?: DownloadMediaItem[];
         error?: string;
     }>;
-    resolve(payload: {sourceId: string; mediaItem: DownloadMediaItem}): Promise<{
-        success: boolean;
-        url?: string;
-        headers?: Record<string, string>;
-        error?: string;
-    }>;
+    resolve(payload: {sourceId: string; mediaItem: DownloadMediaItem; quality?: string}): Promise<DownloadResolveResult>;
     save(payload: {url: string; headers?: Record<string, string>; targetDir: string; fileName: string}): Promise<{
         success: boolean;
         filePath?: string;
@@ -297,14 +296,14 @@ async function enrichRows(
                 let reason = '';
 
                 if (canProbe) {
-                    const probed = await probeMedia!({sourceId, mediaItem: item});
+                    const probed = await probeMediaWithQualityFallback(probeMedia!, {sourceId, mediaItem: item});
                     ok = !!probed?.success;
                     size = probed?.size;
                     contentType = probed?.contentType;
                     url = typeof probed?.url === 'string' ? probed.url : '';
                     reason = probed?.error ?? '';
                 } else {
-                    const resolved = await activeBridge.resolve({sourceId, mediaItem: item});
+                    const resolved = await resolveWithQualityFallback(activeBridge, {sourceId, mediaItem: item});
                     if (resolved?.success && resolved.url) {
                         url = resolved.url;
                         const probed = await activeBridge.probe({url: resolved.url, headers: resolved.headers});
@@ -444,7 +443,7 @@ async function downloadItem(
             showToast('请先在 设置 → 下载源 里选择下载目录', 'error', 3500);
             return;
         }
-        const resolved = await activeBridge.resolve({sourceId, mediaItem: item});
+        const resolved = await resolveWithQualityFallback(activeBridge, {sourceId, mediaItem: item});
         if (!resolved?.success || !resolved.url) {
             throw new Error(resolved?.error || '插件没有返回可用直链');
         }

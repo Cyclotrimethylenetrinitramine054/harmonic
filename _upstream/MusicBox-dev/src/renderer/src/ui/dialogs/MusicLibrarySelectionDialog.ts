@@ -15,13 +15,14 @@ class MusicLibrarySelectionDialog extends Component {
     private filteredTracks: Track[];
     private selectedTracks: Set<string>;
     private listenersSetup: boolean;
+    private loadToken: number;
     private overlay!: HTMLElement;
     private closeBtn!: HTMLElement;
     private cancelBtn!: HTMLElement;
     private confirmBtn!: HTMLButtonElement;
     private searchInput!: HTMLInputElement;
-    private selectAllBtn!: HTMLElement;
-    private clearSelectionBtn!: HTMLElement;
+    private selectAllBtn!: HTMLButtonElement;
+    private clearSelectionBtn!: HTMLButtonElement;
     private selectedCountElement!: HTMLElement;
     private trackListContainer!: HTMLElement;
 
@@ -33,23 +34,21 @@ class MusicLibrarySelectionDialog extends Component {
         this.filteredTracks = [];
         this.selectedTracks = new Set();
         this.listenersSetup = false; // 事件监听器是否已设置
+        this.loadToken = 0; // 用于丢弃过期的异步加载结果
     }
 
     async show(playlist: PlaylistWithTrackIds): Promise<void> {
-        if (!this.listenersSetup) {
-            this.setupElements();
-            this.setupEventListeners();
-            this.listenersSetup = true;
+        if (!this.ensureInitialized()) {
+            return;
         }
+
         this.isVisible = true;
         this.currentPlaylist = playlist;
         this.overlay.style.display = 'flex';
 
-        // 重置状态
-        this.selectedTracks.clear();
-        this.searchInput.value = '';
-        this.updateSelectedCount();
-        await this.loadMusicLibrary();
+        // 每次打开都完整重置，避免上一次的选中态/旧列表残留
+        this.resetState();
+        await this.loadMusicLibrary(playlist?.trackIds);
     }
 
     hide(): void {
@@ -65,35 +64,92 @@ class MusicLibrarySelectionDialog extends Component {
         this.filteredTracks = [];
         this.selectedTracks.clear();
         this.listenersSetup = false;
+        this.loadToken += 1; // 使进行中的加载结果失效
         super.destroy();
+    }
+
+    /**
+     * 首次显示时初始化 DOM 与事件，之后复用。
+     * 若对话框容器缺失则返回 false，下次 show() 会重试初始化。
+     */
+    private ensureInitialized(): boolean {
+        if (this.listenersSetup) {
+            return true;
+        }
+
+        this.setupElements();
+        if (!this.overlay) {
+            return false;
+        }
+
+        this.setupEventListeners();
+        this.listenersSetup = true;
+        return true;
+    }
+
+    /**
+     * 清空所有选中相关状态与列表 DOM。
+     */
+    private resetState(): void {
+        this.selectedTracks.clear();
+        this.allTracks = [];
+        this.filteredTracks = [];
+        this.searchInput.value = '';
+        this.trackListContainer.innerHTML = '';
+        this.setSelectionControlsDisabled(true);
+        this.updateSelectedCount();
     }
 
     setupElements(): void {
         this.overlay = document.getElementById('music-library-selection-dialog') as HTMLElement;
-        this.closeBtn = document.getElementById('music-library-close') as HTMLElement;
-        this.cancelBtn = document.getElementById('music-library-cancel') as HTMLElement;
-        this.confirmBtn = document.getElementById('music-library-confirm') as HTMLButtonElement;
-        this.searchInput = document.getElementById('library-search-input') as HTMLInputElement;
-        this.selectAllBtn = document.getElementById('select-all-tracks') as HTMLElement;
-        this.clearSelectionBtn = document.getElementById('clear-selection') as HTMLElement;
-        this.selectedCountElement = document.getElementById('selected-count') as HTMLElement;
-        this.trackListContainer = document.getElementById('library-track-list') as HTMLElement;
+        if (!this.overlay) {
+            console.error('❌ MusicLibrarySelectionDialog: 未找到对话框容器');
+            return;
+        }
+
+        // 歌单详情页同样渲染了 select-all-tracks / clear-selection，
+        // 必须限制在对话框内部查找，否则会拿到页面上的按钮
+        this.closeBtn = this.overlay.querySelector('#music-library-close') as HTMLElement;
+        this.cancelBtn = this.overlay.querySelector('#music-library-cancel') as HTMLElement;
+        this.confirmBtn = this.overlay.querySelector('#music-library-confirm') as HTMLButtonElement;
+        this.searchInput = this.overlay.querySelector('#library-search-input') as HTMLInputElement;
+        this.selectAllBtn = this.overlay.querySelector('#select-all-tracks') as HTMLButtonElement;
+        this.clearSelectionBtn = this.overlay.querySelector('#clear-selection') as HTMLButtonElement;
+        this.selectedCountElement = this.overlay.querySelector('#selected-count') as HTMLElement;
+        this.trackListContainer = this.overlay.querySelector('#library-track-list') as HTMLElement;
     }
 
     setupEventListeners(): void {
         this.addEventListenerManaged(this.closeBtn, 'click', () => this.hide());
         this.addEventListenerManaged(this.cancelBtn, 'click', () => this.hide());
-        this.addEventListenerManaged(this.confirmBtn, 'click', () => this.addSelectedTracks());
+        this.addEventListenerManaged(this.confirmBtn, 'click', () => {
+            void this.addSelectedTracks();
+        });
         this.addEventListenerManaged(this.searchInput, 'input', () => this.handleSearch());
 
-        // 全选和清除选择按钮
-        this.addEventListenerManaged(this.selectAllBtn, 'click', () => this.selectAllTracks());
-        this.addEventListenerManaged(this.clearSelectionBtn, 'click', () => this.clearSelection());
-
-        // 点击遮罩层关闭
+        // 全选 / 清除选择使用事件委托（绑在遮罩层上）：
+        // 按钮节点即使被重建也不会丢监听，且天然限制在对话框范围内
         this.addEventListenerManaged(this.overlay, 'click', (e: Event) => {
-            if (e.target === this.overlay) {
+            const target = e.target instanceof Element ? e.target : null;
+            if (!target) {
+                return;
+            }
+
+            // 点击遮罩层关闭
+            if (target === this.overlay) {
                 this.hide();
+                return;
+            }
+
+            const actionElement = target.closest('#select-all-tracks, #clear-selection') as HTMLElement | null;
+            if (!actionElement) {
+                return;
+            }
+
+            if (actionElement.id === 'select-all-tracks') {
+                this.selectAllTracks();
+            } else {
+                this.clearSelection();
             }
         });
 
@@ -105,7 +161,9 @@ class MusicLibrarySelectionDialog extends Component {
         });
     }
 
-    async loadMusicLibrary(): Promise<void> {
+    async loadMusicLibrary(existingTrackIds?: string[]): Promise<void> {
+        const requestToken = ++this.loadToken;
+
         try {
             // 显示加载状态
             this.trackListContainer.innerHTML = `
@@ -114,14 +172,29 @@ class MusicLibrarySelectionDialog extends Component {
                     <h3>加载音乐库...</h3>
                 </div>
             `;
+            // 加载期间禁用全选/清除，避免作用在旧数据上
+            this.setSelectionControlsDisabled(true);
 
-            this.allTracks = await playlistDialogActionService.getSelectableTracks(this.currentPlaylist?.trackIds);
+            const tracks = await playlistDialogActionService.getSelectableTracks(existingTrackIds);
 
-            this.filteredTracks = [...this.allTracks];
+            // 已被关闭或重新打开，丢弃过期结果
+            if (requestToken !== this.loadToken || !this.isVisible) {
+                return;
+            }
+
+            this.allTracks = tracks;
+            // 加载期间用户可能已经输入了搜索词，这里按当前输入重新过滤
+            this.applySearchFilter();
             this.renderTrackList();
 
         } catch (error) {
             console.error('❌ 加载音乐库失败:', error);
+            if (requestToken !== this.loadToken) {
+                return;
+            }
+
+            this.allTracks = [];
+            this.filteredTracks = [];
             this.trackListContainer.innerHTML = `
                 <div class="library-empty-state">
                     <svg class="empty-icon" viewBox="0 0 24 24">
@@ -131,6 +204,11 @@ class MusicLibrarySelectionDialog extends Component {
                     <p>无法加载音乐库，请重试</p>
                 </div>
             `;
+        } finally {
+            if (requestToken === this.loadToken) {
+                // 没有可选歌曲时保持禁用
+                this.setSelectionControlsDisabled(this.filteredTracks.length === 0);
+            }
         }
     }
 
@@ -148,16 +226,22 @@ class MusicLibrarySelectionDialog extends Component {
             return;
         }
 
-        this.trackListContainer.innerHTML = this.filteredTracks.map((track, index) => `
-            <div class="library-track-item" data-track-index="${index}">
-                <input type="checkbox" class="track-checkbox" data-track-id="${track.fileId}">
+        this.trackListContainer.innerHTML = this.filteredTracks.map((track, index) => {
+            const trackId = track.fileId || '';
+            // 按 selectedTracks 恢复勾选状态，避免重开对话框后状态错乱
+            const isSelected = trackId !== '' && this.selectedTracks.has(trackId);
+
+            return `
+            <div class="library-track-item${isSelected ? ' selected' : ''}" data-track-index="${index}">
+                <input type="checkbox" class="track-checkbox" data-track-id="${this.escapeHtml(trackId)}"${isSelected ? ' checked' : ''}>
                 <div class="track-info">
                     <div class="track-title">${this.escapeHtml(track.title || track.fileName)}</div>
                     <div class="track-meta">${this.escapeHtml(track.artist || '未知艺术家')} • ${this.escapeHtml(track.album || '未知专辑')}</div>
                 </div>
                 <div class="track-duration">${this.formatDuration(track.duration)}</div>
             </div>
-        `).join('');
+        `;
+        }).join('');
 
         this.setupTrackListEvents();
     }
@@ -207,49 +291,59 @@ class MusicLibrarySelectionDialog extends Component {
                 return;
             }
             const trackId = checkbox.dataset.trackId;
+            const isSelected = Boolean(trackId) && this.selectedTracks.has(trackId as string);
 
-            if (trackId && this.selectedTracks.has(trackId)) {
-                item.classList.add('selected');
-            } else {
-                item.classList.remove('selected');
-            }
+            checkbox.checked = isSelected;
+            item.classList.toggle('selected', isSelected);
         });
     }
 
     updateSelectedCount(): void {
         const count = this.selectedTracks.size;
+
         this.selectedCountElement.textContent = String(count);
         this.confirmBtn.disabled = count === 0;
+        this.confirmBtn.textContent = count === 0 ? '添加选中歌曲' : `添加 ${count} 首歌曲`;
+    }
 
-        if (count === 0) {
-            this.confirmBtn.textContent = '添加选中歌曲';
-        } else {
-            this.confirmBtn.textContent = `添加 ${count} 首歌曲`;
-        }
+    /**
+     * 加载期间禁用全选/清除，避免作用在旧列表上。
+     */
+    private setSelectionControlsDisabled(disabled: boolean): void {
+        this.selectAllBtn.disabled = disabled;
+        this.clearSelectionBtn.disabled = disabled;
     }
 
     handleSearch(): void {
-        const query = this.searchInput.value.trim().toLowerCase();
-
-        if (query === '') {
-            this.filteredTracks = [...this.allTracks];
-        } else {
-            this.filteredTracks = this.allTracks.filter(track => {
-                const title = (track.title || track.fileName || '').toLowerCase();
-                const artist = (track.artist || '').toLowerCase();
-                const album = (track.album || '').toLowerCase();
-
-                return title.includes(query) ||
-                    artist.includes(query) ||
-                    album.includes(query);
-            });
-        }
-
         // 清除当前选择状态（因为索引会变化）
         this.selectedTracks.clear();
         this.updateSelectedCount();
 
+        this.applySearchFilter();
         this.renderTrackList();
+        this.setSelectionControlsDisabled(this.filteredTracks.length === 0);
+    }
+
+    /**
+     * 按搜索框当前内容计算 filteredTracks。
+     */
+    private applySearchFilter(): void {
+        const query = this.searchInput.value.trim().toLowerCase();
+
+        if (query === '') {
+            this.filteredTracks = [...this.allTracks];
+            return;
+        }
+
+        this.filteredTracks = this.allTracks.filter(track => {
+            const title = (track.title || track.fileName || '').toLowerCase();
+            const artist = (track.artist || '').toLowerCase();
+            const album = (track.album || '').toLowerCase();
+
+            return title.includes(query) ||
+                artist.includes(query) ||
+                album.includes(query);
+        });
     }
 
     selectAllTracks(): void {
@@ -260,25 +354,15 @@ class MusicLibrarySelectionDialog extends Component {
             }
         });
 
-        // 更新UI
-        this.trackListContainer.querySelectorAll('.track-checkbox').forEach(checkbox => {
-            (checkbox as HTMLInputElement).checked = true;
-        });
-
-        this.updateSelectedCount();
         this.updateTrackItemStyles();
+        this.updateSelectedCount();
     }
 
     clearSelection(): void {
         this.selectedTracks.clear();
 
-        // 更新UI
-        this.trackListContainer.querySelectorAll('.track-checkbox').forEach(checkbox => {
-            (checkbox as HTMLInputElement).checked = false;
-        });
-
-        this.updateSelectedCount();
         this.updateTrackItemStyles();
+        this.updateSelectedCount();
     }
 
     async addSelectedTracks(): Promise<void> {
@@ -314,8 +398,7 @@ class MusicLibrarySelectionDialog extends Component {
             console.error('❌ 批量添加歌曲失败:', error);
             this.emit('notification', {type: 'error', message: '添加歌曲失败，请重试'});
         } finally {
-            // 恢复按钮状态
-            this.confirmBtn.disabled = false;
+            // 恢复按钮状态（hide() 已清空选中态，updateSelectedCount 会同步 disabled 与文案）
             this.updateSelectedCount();
         }
     }

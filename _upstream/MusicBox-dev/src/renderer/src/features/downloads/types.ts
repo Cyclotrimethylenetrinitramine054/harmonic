@@ -69,6 +69,14 @@ export interface DownloadResolveResult extends DownloadResultBase {
     headers?: Record<string, string>;
 }
 
+/** probeMedia()：解析直链 + 响应头探测 */
+export interface DownloadProbeResult extends DownloadResolveResult {
+    /** 文件大小（字节） */
+    size?: number;
+    /** 响应头 Content-Type */
+    contentType?: string;
+}
+
 /** save() */
 export interface DownloadSaveResult extends DownloadResultBase {
     /** 落盘后的完整路径 */

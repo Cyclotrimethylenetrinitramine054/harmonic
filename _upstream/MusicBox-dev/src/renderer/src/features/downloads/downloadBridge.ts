@@ -11,10 +11,12 @@
  * 不会因为老版本 preload 缺少字段而抛 TypeError。
  */
 
+import {PLUGIN_QUALITY_ATTEMPTS} from './constants';
 import type {
     DownloadDirectoryResult,
     DownloadMediaItem,
     DownloadMutationResult,
+    DownloadProbeResult,
     DownloadResolveResult,
     DownloadSaveResult,
     DownloadSearchResult,
@@ -30,14 +32,7 @@ interface DownloadsBridge {
         error?: string;
     }>;
     /** 解析直链并探测文件大小 / MIME（失败不产生主进程错误日志） */
-    probeMedia?(payload: {sourceId: string; mediaItem: DownloadMediaItem; quality?: string}): Promise<{
-        success: boolean;
-        url?: string;
-        headers?: Record<string, string>;
-        size?: number;
-        contentType?: string;
-        error?: string;
-    }>;
+    probeMedia?(payload: {sourceId: string; mediaItem: DownloadMediaItem; quality?: string}): Promise<DownloadProbeResult>;
     list(): Promise<DownloadSourcesListResult>;
     install(payload: { code: string; fileName?: string }): Promise<DownloadMutationResult>;
     remove(payload: { id: string }): Promise<DownloadMutationResult>;
@@ -100,6 +95,89 @@ export function describeError(error: unknown, fallback = '未知错误'): string
     if (error instanceof Error && error.message) return error.message;
     if (typeof error === 'string' && error.trim()) return error;
     return fallback;
+}
+
+/* ------------------------------------------------------------------ */
+/* 解析直链：统一请求最高音质 + 失败降档                                */
+/* ------------------------------------------------------------------ */
+
+/** 解析 / 探测直链时透传给插件的参数（quality 由本模块按档位注入） */
+export interface ResolveMediaPayload {
+    sourceId: string;
+    mediaItem: DownloadMediaItem;
+}
+
+/** 仅依赖 resolve 的桥片段（设置页与搜索区块各自的最小桥类型都满足） */
+interface ResolveCapableBridge {
+    resolve(payload: ResolveMediaPayload & {quality?: string}): Promise<DownloadResolveResult>;
+}
+
+/** probeMedia 的函数签名（调用方已确认 preload 暴露了该能力） */
+type ProbeMediaFn = (payload: ResolveMediaPayload & {quality?: string}) => Promise<DownloadProbeResult>;
+
+/** 判断 resolve 结果是否真的拿到了可下载直链 */
+function hasUsableUrl(result: DownloadResolveResult | null | undefined): boolean {
+    if (!result || result.success !== true) return false;
+    return typeof result.url === 'string' && result.url.trim().length > 0;
+}
+
+/**
+ * 解析直链：按 super → high → 不带 quality（插件默认档）依次尝试。
+ * 只有失败才降档，成功立即返回，不产生重复请求；全部失败时返回最后一次的错误。
+ */
+export async function resolveWithQualityFallback(
+    bridge: ResolveCapableBridge,
+    payload: ResolveMediaPayload
+): Promise<DownloadResolveResult> {
+    let lastResult: DownloadResolveResult = {success: false, error: '插件没有返回可用直链'};
+
+    for (const quality of PLUGIN_QUALITY_ATTEMPTS) {
+        try {
+            const result = await bridge.resolve(quality === undefined ? payload : {...payload, quality});
+            if (hasUsableUrl(result)) return result;
+            lastResult = {success: false, error: result?.error || '插件没有返回可用直链'};
+        } catch (error) {
+            lastResult = {success: false, error: describeError(error, '直链解析失败')};
+        }
+
+        if (quality !== undefined) {
+            console.debug(`🎵 音质 ${quality} 解析失败，降级重试:`, lastResult.error);
+        }
+    }
+
+    return lastResult;
+}
+
+/**
+ * 探测直链大小 / MIME：与 resolveWithQualityFallback 使用同一档位降级链，
+ * 保证「搜索结果里显示的大小」与最终下载实际拿到的文件一致。
+ *
+ * 例外：直链已经解析成功、只是响应头没探测到（主进程会把 url 一并带回）时
+ * 不降档重试 —— 换低音质并不会让缺失的 Content-Length 变得可读。
+ */
+export async function probeMediaWithQualityFallback(
+    probeMedia: ProbeMediaFn,
+    payload: ResolveMediaPayload
+): Promise<DownloadProbeResult> {
+    let lastResult: DownloadProbeResult = {success: false, error: '直链探测失败'};
+
+    for (const quality of PLUGIN_QUALITY_ATTEMPTS) {
+        try {
+            const result = await probeMedia(quality === undefined ? payload : {...payload, quality});
+            if (result?.success) return result;
+            lastResult = result ?? lastResult;
+            // 直链已解析成功、仅响应头探测失败：不降档
+            if (typeof result?.url === 'string' && result.url.trim()) return result;
+        } catch (error) {
+            lastResult = {success: false, error: describeError(error, '直链探测失败')};
+        }
+
+        if (quality !== undefined) {
+            console.debug(`🎵 音质 ${quality} 探测失败，降级重试:`, lastResult.error);
+        }
+    }
+
+    return lastResult;
 }
 
 /**
