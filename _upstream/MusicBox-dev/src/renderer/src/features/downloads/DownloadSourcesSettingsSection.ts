@@ -599,6 +599,7 @@ class DownloadsSettingsView {
         const name = source.name || source.id;
         if (!source.enabled) {
             const message = `下载源「${name}」已停用，请先启用再测试`;
+            console.info(`[下载源测试] 跳过「${name}」（${source.id}）：源已停用`);
             this.setStatus(`⚠️ ${message}`);
             showToast(message, 'info', 2600);
             return;
@@ -621,17 +622,20 @@ class DownloadsSettingsView {
             const elapsed = Date.now() - started;
             if (!result?.success) {
                 const reason = result?.error || '未知错误';
+                console.warn(`[下载源测试] 失败「${name}」（${source.id}）：${reason}（耗时 ${elapsed}ms）`);
                 this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
                 showToast(`测试失败：${reason}`, 'error', 3200);
                 return;
             }
             const count = Array.isArray(result.data) ? result.data.length : 0;
             const message = `「${name}」测试通过：搜索“${keyword}”返回 ${count} 条（${elapsed}ms）`;
+            console.info(`[下载源测试] 通过「${name}」（${source.id}）：关键词="${keyword}" 返回 ${count} 条，耗时 ${elapsed}ms`);
             this.setStatus(`✅ ${message}`);
             showToast(message, 'success', 3200);
         } catch (error) {
             const elapsed = Date.now() - started;
             const reason = describeError(error);
+            console.error(`[下载源测试] 异常「${name}」（${source.id}）：${reason}（耗时 ${elapsed}ms）`, error);
             this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
             showToast(`测试失败：${reason}`, 'error', 3200);
         } finally {
@@ -972,6 +976,7 @@ class DownloadsSettingsView {
             const resolved = await resolveWithQualityFallback(bridge, {sourceId, mediaItem: item});
             if (!resolved?.success || !resolved.url) {
                 const reason = resolved?.error || '插件没有返回可用直链';
+                console.warn(`[下载] 解析直链失败：${item.title || '(未知曲目)'}（源=${sourceId}）：${reason}`);
                 this.setStatus(`❌ 解析失败：${reason}`);
                 showToast(`解析失败：${reason}`, 'error', 3500);
                 return;
@@ -979,6 +984,7 @@ class DownloadsSettingsView {
 
             const targetDir = await this.ensureTargetDir();
             if (!targetDir) {
+                console.warn(`[下载] 未选择下载目录，已取消：${item.title || '(未知曲目)'}（源=${sourceId}）`);
                 this.setStatus('❌ 请先选择下载目录');
                 showToast('请先选择下载目录', 'error', 3000);
                 return;
@@ -995,15 +1001,18 @@ class DownloadsSettingsView {
             });
             if (!saved?.success) {
                 const reason = saved?.error || '未知错误';
+                console.error(`[下载] 保存失败：${fileName || item.title || '(未知曲目)'}（源=${sourceId}）：${reason}`);
                 this.setStatus(`❌ 下载失败：${reason}`);
                 showToast(`下载失败：${reason}`, 'error', 3500);
                 return;
             }
             const savedPath = saved.filePath || fileName;
+            console.info(`[下载] 完成：${savedPath || item.title || ''}（源=${sourceId}）`);
             this.setStatus(`✅ 已保存：${savedPath}`);
             showToast(`下载完成：${savedPath}`, 'success', 2500);
         } catch (error) {
             const reason = describeError(error);
+            console.error(`[下载] 下载异常：${item.title || '(未知曲目)'}（源=${sourceId}）：${reason}`, error);
             this.setStatus(`❌ 下载失败：${reason}`);
             showToast(`下载失败：${reason}`, 'error', 3500);
         } finally {

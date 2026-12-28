@@ -320,6 +320,7 @@ async function enrichRows(
                     failed += 1;
                     consecutiveFailures += 1;
                     if (!firstError) firstError = reason || '直链解析失败';
+                    console.warn(`[在线搜索] 直链解析失败：${item.title || '(未知曲目)'}（源=${sourceId}）：${reason || '未知原因'}`);
                     if (consecutiveFailures >= 3 && isSourceWideError(firstError)) aborted = true;
                     markFileCell(row, '—', 'empty', `直链解析失败：${reason || '未知原因'}`);
                     continue;
@@ -454,9 +455,12 @@ async function downloadItem(
             fileName: buildFileName(item, resolved.url)
         });
         if (!saved?.success) throw new Error(saved?.error || '下载失败');
+        console.info(`[下载] 完成：${saved.filePath || ''}（源=${sourceId}）`);
         showToast(`已保存：${saved.filePath || ''}`, 'success', 3000);
     } catch (error) {
-        showToast(`下载失败：${describeError(error)}`, 'error', 4000);
+        const reason = describeError(error);
+        console.error(`[下载] 下载失败：${item.title || '(未知曲目)'}（源=${sourceId}）：${reason}`, error);
+        showToast(`下载失败：${reason}`, 'error', 4000);
     } finally {
         button.textContent = original || '下载';
         button.style.pointerEvents = '';
