@@ -32,9 +32,10 @@ export class ContentUIFacade {
         y: number,
         track: Track,
         index: number,
-        selectedTracks?: Set<number>
+        selectedTracks?: Set<number>,
+        context?: string
     ): void {
-        this.app.components.contextMenu?.show(x, y, track, index, selectedTracks);
+        this.app.components.contextMenu?.show(x, y, track, index, selectedTracks, context);
     }
 
     async showPlaylistDetail(playlist: Playlist): Promise<void> {

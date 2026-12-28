@@ -16,7 +16,7 @@ interface PlaylistBindingComponents {
 
 interface PlaylistBindingUI {
     showCreatePlaylistDialog(track?: Track): void;
-    showContextMenu(x: number, y: number, track: Track, index: number, selectedTracks?: Set<number>): void;
+    showContextMenu(x: number, y: number, track: Track, index: number, selectedTracks?: Set<number>, context?: string): void;
 }
 
 export interface PlaylistComponentBindingHost {
@@ -104,7 +104,7 @@ export function bindPlaylistComponentEvents({
     components.playlistDetailPage.on(
         'trackRightClick',
         (track: Track, index: number, x: number, y: number, selectedTracks?: Set<number>) => {
-            ui.showContextMenu(x, y, track, index, selectedTracks);
+            ui.showContextMenu(x, y, track, index, selectedTracks, 'playlist');
         }
     );
 

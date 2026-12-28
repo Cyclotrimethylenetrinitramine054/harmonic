@@ -14,6 +14,7 @@ import {
     libraryPageDataService,
     type LibraryAlbumItem as AlbumItem
 } from "@/features/library/service/LibraryPageDataService";
+import {requestSongContextMenu} from "@/features/contextmenu/SongContextMenuBridge";
 import type {Track} from "@api/types/library";
 
 type AlbumViewSize = 's' | 'm' | 'l';
@@ -624,6 +625,19 @@ class AlbumsPage extends Component {
             if (add) add.addEventListener('click', (e: Event) => {
                 e.stopPropagation();
                 this.emit('addToPlaylist', track);
+            });
+
+            row.addEventListener('contextmenu', (event: MouseEvent) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const trackIndex = Number.parseInt(row.dataset.index ?? '-1', 10);
+                requestSongContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    track,
+                    index: trackIndex >= 0 ? trackIndex : 0,
+                    context: 'album'
+                });
             });
 
             row.addEventListener('dblclick', () => this.emit('trackPlayed', track, 0));

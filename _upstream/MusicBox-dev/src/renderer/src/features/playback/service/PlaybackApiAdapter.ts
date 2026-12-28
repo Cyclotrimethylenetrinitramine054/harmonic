@@ -92,6 +92,11 @@ export class PlaybackApiAdapter {
         return await api.setPlaylist(tracks, startIndex);
     }
 
+    async insertNextInQueue(track: Track): Promise<boolean> {
+        const api = this.getRuntime();
+        return await api.insertNextInQueue(track);
+    }
+
     async getPosition(): Promise<number> {
         const api = this.getRuntime();
         return await api.getPosition();

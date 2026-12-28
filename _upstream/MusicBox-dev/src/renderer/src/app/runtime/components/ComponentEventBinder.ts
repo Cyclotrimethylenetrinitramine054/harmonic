@@ -18,6 +18,7 @@ import {bindPlaybackComponentEvents, type PlaybackComponentBindingHost} from "@/
 import {bindPlaylistComponentEvents, type PlaylistComponentBindingHost} from "@/features/playlists/ui-bindings";
 import {bindSettingsComponentEvents, type SettingsComponentBindingHost} from "@/features/settings/ui-bindings";
 import type {NavigationComponentBindingHost, PageComponentBindingHost} from "./bindings/ComponentBindingTypes";
+import {onSongContextMenuRequest} from '@/features/contextmenu/SongContextMenuBridge';
 
 export interface ComponentBindingPorts {
     navigation: NavigationComponentBindingHost;
@@ -135,6 +136,11 @@ export class ComponentEventBinder {
             }
         });
         this.pageBindings.setupComponentEvents();
+
+        // 全应用统一的歌曲条目右键菜单：任意页面调用 requestSongContextMenu → 全局 ContextMenu
+        onSongContextMenuRequest(({x, y, track, index, selectedTracks, context}) => {
+            this.ui.content.showContextMenu(x, y, track, index, selectedTracks, context);
+        });
 
         // 手动指定歌词后，歌词页按曲目路径缓存了「上一次加载结果」，只改数据不会重绘。
         // LyricsFileImportService 会广播 lyrics:reload；这里负责让歌词页重新加载一次。

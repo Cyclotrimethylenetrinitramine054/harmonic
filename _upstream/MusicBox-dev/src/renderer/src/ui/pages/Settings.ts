@@ -45,6 +45,7 @@ import {
     type TraySettingsElements
 } from "@/features/settings/service";
 import {Component} from "@ui/base/Component";
+import {debugLogService} from "@/features/settings/service/DebugLogService";
 import type {MusicBoxSettings} from "@api/types/settings";
 
 const getInputTarget = (event: Event): HTMLInputElement => event.target as HTMLInputElement;
@@ -108,12 +109,24 @@ class Settings extends Component {
         this.syncThemeModeSelect();
         this.syncPageHeader(this.currentSection);
         settingsPageVisibilityService.show(this.page);
+        // 首次进入设置页时，先让页面完成首帧渲染，再把非关键刷新（曲库目录、GPU 状态、
+        // 缓存统计）延后到空闲时段执行，避免打开设置页卡顿。
+        const scheduleIdle = (task: () => void): void => {
+            const idle = (window as unknown as {requestIdleCallback?: (cb: () => void, opts?: {timeout: number}) => number}).requestIdleCallback;
+            if (typeof idle === 'function') {
+                idle(task, {timeout: 600});
+            } else {
+                setTimeout(task, 0);
+            }
+        };
         // 曲库目录的真相在主进程（music-folders-settings.json），主页扫描、插件、
         // 自动扫描调度都可能改它。本组件的列表只在构造时渲染过一次，故每次进入都重拉。
-        await this.refreshMusicFolders();
-        void this.refreshGpuAcceleration();
+        scheduleIdle(() => { void this.refreshMusicFolders(); });
+        scheduleIdle(() => { void this.refreshGpuAcceleration(); });
         // 缓存统计只是展示信息，不阻塞设置页打开：进页面先渲染，统计回来再填。
-        void settingsToolsController.showCacheStatistics(this.getSettingsToolsElements(), {silent: true});
+        scheduleIdle(() => {
+            void settingsToolsController.showCacheStatistics(this.getSettingsToolsElements(), {silent: true});
+        });
     }
 
     hide(): void {
@@ -216,6 +229,10 @@ class Settings extends Component {
 
         // 打开应用数据文件夹按钮
         this.openSoftDirBtn = this.element.querySelector('#open-soft-dir');
+
+        // 调试日志开关与打开日志目录
+        this.debugLogToggle = this.element.querySelector('#debug-log-toggle');
+        this.openDebugLogDirBtn = this.element.querySelector('#open-debug-log-dir');
 
         // 开发者工具按钮
         this.developerToolsBtn = this.element.querySelector('#developer-tools');
@@ -466,6 +483,24 @@ class Settings extends Component {
             });
         }
 
+        // 调试日志开关（默认关闭，开启即时生效）
+        if (this.debugLogToggle) {
+            this.addEventListenerManaged(this.debugLogToggle, 'change', (e: Event) => {
+                const enabled = getInputTarget(e).checked;
+                this.updateSetting('debugLogEnabled', enabled);
+                void debugLogService.setEnabled(enabled);
+                showToast(enabled ? '调试日志已开启' : '调试日志已关闭', 'info', 2200);
+            });
+        }
+
+        // 打开调试日志目录
+        if (this.openDebugLogDirBtn) {
+            this.addEventListenerManaged(this.openDebugLogDirBtn, 'click', async () => {
+                const dir = await debugLogService.getLogDir();
+                if (dir) await window.electronAPI.openPath(dir);
+            });
+        }
+
         // 开发者工具按钮
         if (this.developerToolsBtn) {
             this.addEventListenerManaged(this.developerToolsBtn, 'click', async () => {
@@ -578,6 +613,11 @@ class Settings extends Component {
     // 初始化设置值
     initializeSettings(): void {
         const initialValues = settingsStore.getInitialValues(this.settings);
+
+        // 调试日志：未设置过按关闭处理，并把当前状态同步给主进程
+        const debugLogEnabled = (this.settings as unknown as Record<string, unknown>).debugLogEnabled === true;
+        if (this.debugLogToggle) this.debugLogToggle.checked = debugLogEnabled;
+        void debugLogService.setEnabled(debugLogEnabled);
 
         this.languageSelect.value = initialValues.language;
         this.autoplayToggle.checked = initialValues.autoplay;

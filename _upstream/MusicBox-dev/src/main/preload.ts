@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ensureDirectoryExists: (dirPath: string) => ipcRenderer.invoke('app:ensureDirectoryExists', dirPath),
     openDevTools: () => ipcRenderer.invoke('app:openDevTools'),
     openPath: (path: string) => ipcRenderer.invoke('app:openPath', path),
+    showItemInFolder: (filePath: string) => ipcRenderer.invoke('app:showItemInFolder', filePath),
     openExternal: (url: string) => ipcRenderer.invoke('app:openExternal', url),
 
     // 文件对话框
@@ -611,6 +612,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 内存管理
     memory: {
         forceGC: () => ipcRenderer.invoke('memory:forceGC'),
+    },
+
+    // 调试日志（设置页开关）：主进程按开关把主/渲染进程日志写入 <logsDir>/harmonic-YYYY-MM-DD.log
+    debugLog: {
+        setEnabled: (enabled: boolean) => ipcRenderer.invoke('debugLog:setEnabled', enabled),
+        write: (payload: { level: string; message: string }) => ipcRenderer.invoke('debugLog:write', payload),
+        getDir: () => ipcRenderer.invoke('debugLog:getDir'),
     },
 
     extensions: {

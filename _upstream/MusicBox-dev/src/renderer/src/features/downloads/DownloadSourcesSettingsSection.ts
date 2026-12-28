@@ -562,6 +562,13 @@ class DownloadsSettingsView {
         toggleWrap.appendChild(toggleLabel);
         controls.appendChild(toggleWrap);
 
+        // 测试按钮
+        const testButton = document.createElement('button');
+        testButton.className = 'settings-button secondary';
+        testButton.textContent = '测试';
+        testButton.dataset.role = 'test';
+        controls.appendChild(testButton);
+
         // 删除按钮
         const removeButton = document.createElement('button');
         removeButton.className = 'settings-button secondary';
@@ -574,11 +581,63 @@ class DownloadsSettingsView {
         toggleInput.addEventListener('change', () => {
             void this.toggleSource(source, toggleInput, toggleLabel);
         });
+        testButton.addEventListener('click', () => {
+            void this.testSource(source, testButton);
+        });
         removeButton.addEventListener('click', () => {
             void this.removeSource(source, removeButton);
         });
 
         return row;
+    }
+
+    /** 测试下载源是否可用：用一个固定关键词走一遍插件的搜索接口，显示耗时与返回条数 */
+    private async testSource(source: DownloadSourceInfo, button: HTMLButtonElement): Promise<void> {
+        const bridge = this.requireBridge();
+        if (!bridge) return;
+
+        const name = source.name || source.id;
+        if (!source.enabled) {
+            const message = `下载源「${name}」已停用，请先启用再测试`;
+            this.setStatus(`⚠️ ${message}`);
+            showToast(message, 'info', 2600);
+            return;
+        }
+
+        const original = button.textContent;
+        button.disabled = true;
+        button.textContent = '测试中…';
+        const started = Date.now();
+        const keyword = '周杰伦';
+        const timeoutMs = 15000;
+
+        try {
+            const result = await Promise.race([
+                bridge.search({sourceId: source.id, keyword, page: 1}),
+                new Promise<never>((_, reject) => {
+                    setTimeout(() => reject(new Error('请求超时（15 秒）')), timeoutMs);
+                })
+            ]);
+            const elapsed = Date.now() - started;
+            if (!result?.success) {
+                const reason = result?.error || '未知错误';
+                this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
+                showToast(`测试失败：${reason}`, 'error', 3200);
+                return;
+            }
+            const count = Array.isArray(result.data) ? result.data.length : 0;
+            const message = `「${name}」测试通过：搜索“${keyword}”返回 ${count} 条（${elapsed}ms）`;
+            this.setStatus(`✅ ${message}`);
+            showToast(message, 'success', 3200);
+        } catch (error) {
+            const elapsed = Date.now() - started;
+            const reason = describeError(error);
+            this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
+            showToast(`测试失败：${reason}`, 'error', 3200);
+        } finally {
+            button.disabled = false;
+            button.textContent = original;
+        }
     }
 
     private async toggleSource(

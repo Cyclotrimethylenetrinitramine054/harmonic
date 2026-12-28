@@ -105,6 +105,10 @@ export class PlaybackService {
         return await playbackApiAdapter.setPlaylist(tracks, startIndex);
     }
 
+    async insertNextInQueue(track: Track): Promise<boolean> {
+        return await playbackApiAdapter.insertNextInQueue(track);
+    }
+
     async getPosition(): Promise<number> {
         return await playbackApiAdapter.getPosition();
     }

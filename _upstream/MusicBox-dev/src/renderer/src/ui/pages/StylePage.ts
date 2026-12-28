@@ -9,6 +9,7 @@ import {Component} from '@ui/base/Component';
 import {playbackController} from '@/features/playback/PlaybackController';
 import {libraryDataService} from '@/features/library/service/LibraryDataService';
 import {bindAnalysisButton} from '@/features/radio/AnalysisButtonController';
+import {requestSongContextMenu} from '@/features/contextmenu/SongContextMenuBridge';
 import type {Track} from '@api/types/track';
 
 interface RadioTrackLike {
@@ -195,6 +196,20 @@ export class StylePage extends Component {
         this.element.querySelectorAll<HTMLElement>('.style-track-row').forEach((row) => {
             row.addEventListener('dblclick', () => {
                 void this.playGroup(row.dataset.index ?? '0');
+            });
+            row.addEventListener('contextmenu', (event: MouseEvent) => {
+                event.preventDefault();
+                const group = this.groups().find((item) => item.key === this.selectedGroup);
+                const index = Number.parseInt(row.dataset.index ?? '-1', 10);
+                const item = group?.tracks[index];
+                if (!item) return;
+                requestSongContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    track: this.toPlayableTrack(item),
+                    index,
+                    context: 'style'
+                });
             });
         });
 

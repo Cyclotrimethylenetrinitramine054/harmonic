@@ -651,6 +651,62 @@ export class MusicBoxAPI extends EventEmitter {
         }
     }
 
+    /** 把一首歌插到当前曲目之后（「下一首播放」），其余曲目顺序保持不变 */
+    async insertNextInQueue(track: Track): Promise<boolean> {
+        try {
+            if (!track || !track.filePath) return false;
+
+            const currentPlaylist = this.playlist;
+            if (currentPlaylist.length === 0) {
+                // 空队列：只加入队列，不自动播放
+                if (this.audioEngine) {
+                    const ok = this.audioEngine.setPlaylist([track], -1);
+                    if (!ok) return false;
+                } else {
+                    await audioGateway.setPlaylist([track]);
+                }
+                this.playlist = [track];
+                this.currentIndex = -1;
+                this.emit('playlistChanged', [track]);
+                this.saveCurrentPlaybackState();
+                console.log('✅ API: 下一首播放（空队列）:', track.title);
+                return true;
+            }
+
+            const currentIndex = this.currentIndex;
+            const insertIndex = currentIndex >= 0
+                ? Math.min(currentIndex + 1, currentPlaylist.length)
+                : 0;
+
+            // 下一首已经是同一首歌时不重复插入
+            const nextTrack = currentPlaylist[insertIndex];
+            if (nextTrack && nextTrack.filePath === track.filePath) {
+                return true;
+            }
+
+            const nextPlaylist = [...currentPlaylist];
+            nextPlaylist.splice(insertIndex, 0, track);
+
+            if (this.audioEngine) {
+                const ok = this.audioEngine.setPlaylist(nextPlaylist, currentIndex);
+                if (!ok) return false;
+            } else {
+                await audioGateway.setPlaylist(nextPlaylist);
+            }
+
+            // 插入点在当前曲目之后，currentIndex 及之前的所有索引不变
+            this.playlist = nextPlaylist;
+            this.emit('playlistChanged', nextPlaylist);
+            this.emit('trackIndexChanged', this.currentIndex);
+            this.saveCurrentPlaybackState();
+            console.log(`✅ API: 下一首播放已插入（位置 ${insertIndex + 1}）:`, track.title);
+            return true;
+        } catch (error) {
+            console.error('❌ API: 下一首播放插入失败:', error);
+            return false;
+        }
+    }
+
     async nextTrack(): Promise<boolean> {
         try {
             // 防止快速切换时的竞态条件

@@ -90,6 +90,10 @@ class PlaybackController {
         return await playbackService.setPlaylist(tracks, startIndex);
     }
 
+    async insertNextInQueue(track: Track): Promise<boolean> {
+        return await playbackService.insertNextInQueue(track);
+    }
+
     async adjustVolume(delta: number): Promise<boolean> {
         return await this.setVolume(this.getVolume() + delta);
     }

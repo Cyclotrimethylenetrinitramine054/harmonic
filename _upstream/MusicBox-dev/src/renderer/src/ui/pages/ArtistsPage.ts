@@ -14,6 +14,7 @@ import {localCoverManager} from "@/features/mediaAssets/service/LocalCoverManage
 import {openCoverSearchDialog} from "@ui/modals/CoverSearchDialog";
 import {settingsStore} from "@/features/settings/service/SettingsStore";
 import {mediaDirectorySettingsService} from "@/features/settings/service/MediaDirectorySettingsService";
+import {requestSongContextMenu} from "@/features/contextmenu/SongContextMenuBridge";
 import type {Track} from "@api/types/track";
 
 type ArtistViewMode = 'constellation' | 'galaxy';
@@ -1543,6 +1544,20 @@ class ArtistsPage extends Component {
             const track = selectedArtist.tracks.find((t) => t.filePath === trackPath);
 
             if (!track) return;
+
+            // 右键：统一歌曲右键菜单
+            row.addEventListener('contextmenu', (event: MouseEvent) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const trackIndex = selectedArtist.tracks.findIndex((t) => t.filePath === trackPath);
+                requestSongContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    track,
+                    index: trackIndex >= 0 ? trackIndex : 0,
+                    context: 'artist'
+                });
+            });
 
             // 播放按钮
             const playBtn = row.querySelector('.track-actions .action-btn:first-child');

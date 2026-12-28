@@ -48,6 +48,7 @@ export interface PlaybackRuntimePort {
     setVolume(volume: number): Promise<boolean>;
     setPosition(position: number): Promise<boolean>;
     setPlaylist(tracks: Track[], startIndex?: number): Promise<boolean>;
+    insertNextInQueue(track: Track): Promise<boolean>;
     getPosition(): Promise<number>;
     getCurrentTrack(): Track | null;
     togglePlayMode(): PlayMode;

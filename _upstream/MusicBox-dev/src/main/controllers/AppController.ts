@@ -1,4 +1,4 @@
-﻿// App 基础信息控制器
+// App 基础信息控制器
 
 import {app, shell} from 'electron';
 import * as fs from 'fs';
@@ -62,6 +62,21 @@ export class AppController extends BaseController {
             return {success: true};
         } catch (error: any) {
             console.error('❌ 打开文件夹失败:', error);
+            return {success: false, error: error.message};
+        }
+    }
+
+    /** 在资源管理器中定位并选中文件（右键菜单「打开文件位置」） */
+    @IpcHandle('app:showItemInFolder')
+    async showItemInFolder(filePath: string): Promise<{ success: boolean; error?: string }> {
+        try {
+            if (!filePath || typeof filePath !== 'string') {
+                return {success: false, error: '无效的文件路径'};
+            }
+            shell.showItemInFolder(filePath);
+            return {success: true};
+        } catch (error: any) {
+            console.error('❌ 在文件夹中定位文件失败:', error);
             return {success: false, error: error.message};
         }
     }

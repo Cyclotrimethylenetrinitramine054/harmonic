@@ -7,6 +7,7 @@
 // 把 userData / sessionData / logs / crashDumps 改到 exe 同级的 MusicBoxData\ 下。
 // ConfigManager、WindowManager 与各 Controller 都在构造时读 userData，晚一步就失效。
 import {applyPortablePaths} from './core/PortablePaths';
+import {installAppLogger} from './services/AppLogger';
 
 import {app, BrowserWindow, protocol} from 'electron';
 import {Application} from './core/Application';
@@ -14,6 +15,8 @@ import {getAudioStreamScheme} from './services/audio/AudioStreamProtocol';
 
 // 尽早生效（此时 app 还没 ready，getPath/setPath 均可用）
 const portableLayout = applyPortablePaths();
+// 可开关的调试日志：默认关闭不写盘；开启后捕获主进程 console 与渲染进程转发
+installAppLogger();
 // 让相似电台/标签覆盖也走便携目录；目录里还没有 radio.json 时，
 // SimilarityService 会退回随包分发的只读快照（首次运行由 ensureRadioData 播种）。
 process.env.MUSICBOX_RADIO_DATA = portableLayout.radioDir;

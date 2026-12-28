@@ -126,6 +126,25 @@ class Playlist extends Component {
             }
         });
 
+        // 右键歌曲条目：交给全局歌曲右键菜单（context = queue，会显示「移出播放队列」）
+        this.addEventListenerManaged(this.tracksContainer, 'contextmenu', (e: Event) => {
+            const event = e as MouseEvent;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest('.playlist-track-remove')) {
+                return;
+            }
+
+            const trackEl = target?.closest<HTMLElement>('.playlist-track');
+            if (trackEl) {
+                const index = Number.parseInt(trackEl.dataset.index || '-1', 10);
+                const payload = this.createTrackPayload(index);
+                if (payload) {
+                    event.preventDefault();
+                    this.emit('trackRightClick', payload, event.clientX, event.clientY);
+                }
+            }
+        });
+
         // Close on outside click
         this.addEventListenerManaged(document, 'click', (e: Event) => {
             const target = e.target as HTMLElement | null;

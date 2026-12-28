@@ -7,6 +7,7 @@ import {localCoverManager} from "@/features/mediaAssets/service/LocalCoverManage
 import {recentPlaybackHistoryService} from "@/features/playback/service/RecentPlaybackHistoryService";
 import {formatTime} from "@utils/index.js";
 import {Component} from "@ui/base/Component";
+import {requestSongContextMenu} from "@/features/contextmenu/SongContextMenuBridge";
 import type {Track} from "@api/types/library";
 
 interface RecentTrack extends Track {
@@ -353,6 +354,14 @@ class RecentPage extends Component {
             const track = this.recentTracks[index];
 
             if (!track) return;
+
+            // 右键：统一歌曲右键菜单
+            item.addEventListener('contextmenu', (e: Event) => {
+                const event = e as MouseEvent;
+                event.preventDefault();
+                event.stopPropagation();
+                requestSongContextMenu({x: event.clientX, y: event.clientY, track, index, context: 'recent'});
+            });
 
             // 播放按钮
             const playBtn = item.querySelector('.play-btn');

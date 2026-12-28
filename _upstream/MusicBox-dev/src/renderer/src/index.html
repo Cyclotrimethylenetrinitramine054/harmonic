@@ -326,6 +326,12 @@
                 </svg>
                 <span>播放</span>
             </div>
+            <div class="context-menu-item" id="context-play-next">
+                <svg class="icon" viewBox="0 0 24 24">
+                    <path d="M6,18L14.5,12L6,6M16,6V18H18V6H16Z"/>
+                </svg>
+                <span>下一首播放</span>
+            </div>
             <div class="context-menu-item" id="context-add-to-playlist">
                 <svg class="icon" viewBox="0 0 24 24">
                     <path d="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"/>
@@ -356,6 +362,18 @@
                     <path d="M3,5H21V7H3V5M3,9H21V11H3V9M3,13H15V15H3V13M3,17H15V19H3V17Z"/>
                 </svg>
                 <span>指定歌词文件</span>
+            </div>
+            <div class="context-menu-item" id="context-open-location">
+                <svg class="icon" viewBox="0 0 24 24">
+                    <path d="M10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6H12L10,4Z"/>
+                </svg>
+                <span>打开文件位置</span>
+            </div>
+            <div class="context-menu-item" id="context-remove-from-queue" style="display:none;">
+                <svg class="icon" viewBox="0 0 24 24">
+                    <path d="M19,13H5V11H19V13Z"/>
+                </svg>
+                <span>移出播放队列</span>
             </div>
             <div class="context-menu-item" id="context-delete">
                 <svg class="icon" viewBox="0 0 24 24">
@@ -1231,6 +1249,29 @@
                                     <input type="checkbox" id="hardware-acceleration-toggle" class="toggle-input">
                                     <label for="hardware-acceleration-toggle" class="toggle-label"></label>
                                 </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">调试日志</label>
+                                <p class="item-description">开启后把主进程与界面日志写入日志目录的 harmonic-日期.log（按天，保留 7 天），便于排查问题；默认关闭</p>
+                            </div>
+                            <div class="item-control">
+                                <div class="toggle-switch">
+                                    <input type="checkbox" id="debug-log-toggle" class="toggle-input">
+                                    <label for="debug-log-toggle" class="toggle-label"></label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">打开日志目录</label>
+                                <p class="item-description">调试日志与运行日志所在文件夹</p>
+                            </div>
+                            <div class="item-control">
+                                <button class="settings-button" id="open-debug-log-dir">打开文件夹</button>
                             </div>
                         </div>
 

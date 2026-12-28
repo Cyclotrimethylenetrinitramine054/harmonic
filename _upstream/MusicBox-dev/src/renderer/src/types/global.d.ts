@@ -81,6 +81,16 @@ interface ElectronAPI {
     // 打开指定目录
     openPath: (path: string) => Promise<{ success: boolean, error?: string }>;
 
+    // 在资源管理器中定位文件
+    showItemInFolder: (filePath: string) => Promise<{ success: boolean, error?: string }>;
+
+    // 调试日志开关（写入 <logsDir>/harmonic-YYYY-MM-DD.log）
+    debugLog: {
+        setEnabled: (enabled: boolean) => Promise<{ success: boolean, enabled: boolean, dir: string }>;
+        write: (payload: { level: string, message: string }) => Promise<boolean>;
+        getDir: () => Promise<{ success: boolean, dir: string }>;
+    };
+
     // 使用系统默认程序打开外部链接
     openExternal: (url: string) => Promise<{ success: boolean, error?: string }>;
 
