@@ -28,6 +28,28 @@ const SECTION_ID = 'downloads-settings-section';
 const SECTION_KEY = 'downloads';
 const NAV_ID = 'downloads-nav-btn';
 const STYLE_ID = 'downloads-settings-styles';
+/** 下载源测试统一使用的搜索关键词 */
+const TEST_KEYWORD = '周杰伦';
+/** 单个下载源测试的超时时间（毫秒） */
+const TEST_TIMEOUT_MS = 15000;
+/** 行内报错文案的最大长度，超出部分截断（完整信息写入 console.error 与 title） */
+const TEST_ERROR_MAX_LENGTH = 200;
+
+/** 下载源测试的三类结果：正常 / 无结果 / 报错 */
+type SourceTestCategory = 'ok' | 'empty' | 'error';
+
+/** 单次下载源测试的结果摘要（用于行内展示、状态栏与批量汇总） */
+interface SourceTestOutcome {
+    category: SourceTestCategory;
+    keyword: string;
+    elapsedMs: number;
+    count: number;
+    /** 仅 category === 'error' 时有值，保留完整错误信息 */
+    error?: string;
+}
+
+/** 非空下载桥类型（requireBridge 通过后使用） */
+type DownloadsBridge = NonNullable<ReturnType<typeof getDownloadsBridge>>;
 
 /** 分区内的运行期状态（不持久化，重开设置页重新拉取） */
 interface SectionState {
@@ -88,6 +110,31 @@ function ensureStyles(): void {
             display: flex;
             align-items: center;
             gap: var(--spacing-md);
+        }
+        #${SECTION_ID} .downloads-source-row .item-info {
+            row-gap: 2px;
+        }
+        #${SECTION_ID} .downloads-source-test-result {
+            grid-column: 2;
+            min-width: 0;
+            font-size: 12px;
+            line-height: 1.5;
+            color: var(--color-text-secondary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        #${SECTION_ID} .downloads-source-test-result:empty {
+            display: none;
+        }
+        #${SECTION_ID} .downloads-source-test-result.is-ok {
+            color: var(--color-success);
+        }
+        #${SECTION_ID} .downloads-source-test-result.is-empty {
+            color: var(--color-warning);
+        }
+        #${SECTION_ID} .downloads-source-test-result.is-error {
+            color: var(--color-danger);
         }
         #${SECTION_ID} .downloads-block {
             display: flex;
@@ -179,6 +226,7 @@ function buildSectionMarkup(): string {
                 <p class="item-description">启用或删除下载源插件；停用后不会出现在下方搜索源里</p>
             </div>
             <div class="item-control">
+                <button class="settings-button secondary" data-role="test-all">测试全部</button>
                 <button class="settings-button secondary" data-role="refresh-sources">刷新列表</button>
             </div>
         </div>
@@ -338,6 +386,13 @@ function formatDuration(value: number | undefined): string {
     return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${minutes}:${pad(seconds)}`;
 }
 
+/** 行内报错文案过长时截断并加省略号（完整信息仍保留在 console.error 与 title） */
+function truncateTestError(message: string): string {
+    return message.length > TEST_ERROR_MAX_LENGTH
+        ? `${message.slice(0, TEST_ERROR_MAX_LENGTH)}…`
+        : message;
+}
+
 /** 去掉文件名里的非法字符 */
 function sanitizeFileName(name: string): string {
     const cleaned = name
@@ -370,6 +425,7 @@ class DownloadsSettingsView {
     private readonly section: HTMLElement;
     private readonly sourceList: HTMLElement;
     private readonly refreshButton: HTMLButtonElement | null;
+    private readonly testAllButton: HTMLButtonElement | null;
     private readonly pickFileButton: HTMLButtonElement | null;
     private readonly codeInput: HTMLTextAreaElement;
     private readonly installButton: HTMLButtonElement | null;
@@ -381,11 +437,16 @@ class DownloadsSettingsView {
     private readonly targetDirLabel: HTMLElement;
     private readonly pickDirButton: HTMLButtonElement | null;
     private readonly statusLine: HTMLElement;
+    /** 各下载源行内的测试结果元素（随列表重建刷新） */
+    private readonly testResultElements = new Map<string, HTMLElement>();
+    /** 「测试全部」是否正在执行（防止重复触发） */
+    private testingAll = false;
 
     constructor(section: HTMLElement) {
         this.section = section;
         this.sourceList = mustQuery<HTMLElement>(section, 'source-list');
         this.refreshButton = section.querySelector<HTMLButtonElement>('[data-role="refresh-sources"]');
+        this.testAllButton = section.querySelector<HTMLButtonElement>('[data-role="test-all"]');
         this.pickFileButton = section.querySelector<HTMLButtonElement>('[data-role="pick-file"]');
         this.codeInput = mustQuery<HTMLTextAreaElement>(section, 'code-input');
         this.installButton = section.querySelector<HTMLButtonElement>('[data-role="install"]');
@@ -405,6 +466,7 @@ class DownloadsSettingsView {
             this.section.dataset.downloadsBound = '1';
 
             this.refreshButton?.addEventListener('click', () => void this.refreshSources(true));
+            this.testAllButton?.addEventListener('click', () => void this.testAllSources());
             this.pickFileButton?.addEventListener('click', () => void this.installFromFile());
             this.installButton?.addEventListener('click', () => void this.installFromTextarea());
             this.searchButton?.addEventListener('click', () => void this.runSearch(true));
@@ -458,6 +520,7 @@ class DownloadsSettingsView {
         if (!bridge) {
             state.sources = [];
             this.sourceList.innerHTML = '';
+            this.testResultElements.clear();
             this.appendEmpty(this.sourceList, '无法读取插件列表：下载源接口不可用');
             this.renderSearchSources();
             this.setStatus('⚠️ 下载源接口不可用，请确认主进程已注册 downloads:* 通道');
@@ -496,6 +559,7 @@ class DownloadsSettingsView {
     private renderSourcesError(reason: string): void {
         state.sources = [];
         this.sourceList.innerHTML = '';
+        this.testResultElements.clear();
         this.appendEmpty(this.sourceList, `读取插件列表失败：${reason}`);
         this.renderSearchSources();
     }
@@ -503,6 +567,7 @@ class DownloadsSettingsView {
     private renderSources(sources: DownloadSourceInfo[]): void {
         state.sources = sources;
         this.sourceList.innerHTML = '';
+        this.testResultElements.clear();
 
         if (!sources.length) {
             this.appendEmpty(
@@ -541,6 +606,13 @@ class DownloadsSettingsView {
         const idText = `id：${source.id}`;
         description.textContent = `${platform} · ${version} · ${idText}`;
         info.appendChild(description);
+
+        // 测试结果：位于源描述下方（grid 第二列），首次测试后才有内容
+        const testResult = document.createElement('span');
+        testResult.className = 'downloads-source-test-result';
+        testResult.dataset.role = 'test-result';
+        info.appendChild(testResult);
+        this.testResultElements.set(source.id, testResult);
         row.appendChild(info);
 
         const controls = document.createElement('div');
@@ -591,13 +663,16 @@ class DownloadsSettingsView {
         return row;
     }
 
-    /** 测试下载源是否可用：用一个固定关键词走一遍插件的搜索接口，显示耗时与返回条数 */
+    /** 测试单个下载源：固定关键词搜索一次，按三类结果更新行内与底部状态栏 */
     private async testSource(source: DownloadSourceInfo, button: HTMLButtonElement): Promise<void> {
+        // 批量测试进行中时忽略单源测试，避免两处同时改写同一行结果与状态栏
+        if (this.testingAll) return;
         const bridge = this.requireBridge();
         if (!bridge) return;
 
         const name = source.name || source.id;
         if (!source.enabled) {
+            this.clearTestResult(source.id);
             const message = `下载源「${name}」已停用，请先启用再测试`;
             console.info(`[下载源测试] 跳过「${name}」（${source.id}）：源已停用`);
             this.setStatus(`⚠️ ${message}`);
@@ -605,43 +680,183 @@ class DownloadsSettingsView {
             return;
         }
 
-        const original = button.textContent;
+        const original = button.textContent || '测试';
         button.disabled = true;
         button.textContent = '测试中…';
-        const started = Date.now();
-        const keyword = '周杰伦';
-        const timeoutMs = 15000;
-
         try {
-            const result = await Promise.race([
-                bridge.search({sourceId: source.id, keyword, page: 1}),
-                new Promise<never>((_, reject) => {
-                    setTimeout(() => reject(new Error('请求超时（15 秒）')), timeoutMs);
-                })
-            ]);
-            const elapsed = Date.now() - started;
-            if (!result?.success) {
-                const reason = result?.error || '未知错误';
-                console.warn(`[下载源测试] 失败「${name}」（${source.id}）：${reason}（耗时 ${elapsed}ms）`);
-                this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
-                showToast(`测试失败：${reason}`, 'error', 3200);
-                return;
-            }
-            const count = Array.isArray(result.data) ? result.data.length : 0;
-            const message = `「${name}」测试通过：搜索“${keyword}”返回 ${count} 条（${elapsed}ms）`;
-            console.info(`[下载源测试] 通过「${name}」（${source.id}）：关键词="${keyword}" 返回 ${count} 条，耗时 ${elapsed}ms`);
-            this.setStatus(`✅ ${message}`);
-            showToast(message, 'success', 3200);
-        } catch (error) {
-            const elapsed = Date.now() - started;
-            const reason = describeError(error);
-            console.error(`[下载源测试] 异常「${name}」（${source.id}）：${reason}（耗时 ${elapsed}ms）`, error);
-            this.setStatus(`❌ 「${name}」测试失败（${elapsed}ms）：${reason}`);
-            showToast(`测试失败：${reason}`, 'error', 3200);
+            const outcome = await this.executeSourceTest(bridge, source);
+            this.reportSingleTestResult(name, outcome);
         } finally {
             button.disabled = false;
             button.textContent = original;
         }
+    }
+
+    /** 顺序测试全部已启用的下载源（停用的不计入统计），逐个把结果写到对应行 */
+    private async testAllSources(): Promise<void> {
+        if (this.testingAll) return;
+        const bridge = this.requireBridge();
+        if (!bridge) return;
+
+        const targets = state.sources.filter((source) => source.enabled);
+        if (!targets.length) {
+            const message = '没有已启用的下载源可测试';
+            this.setStatus(`⚠️ ${message}`);
+            showToast(message, 'info', 2600);
+            return;
+        }
+
+        this.testingAll = true;
+        targets.forEach((source) => this.clearTestResult(source.id));
+
+        const total = targets.length;
+        let okCount = 0;
+        let emptyCount = 0;
+        let errorCount = 0;
+
+        try {
+            for (let index = 0; index < total; index += 1) {
+                const source = targets[index];
+                const name = source.name || source.id;
+                setButtonBusy(this.testAllButton, true, `测试中…（${index + 1}/${total}）`, '测试全部');
+                this.setStatus(`🔄 正在测试下载源（${index + 1}/${total}）：「${name}」…`);
+
+                const outcome = await this.executeSourceTest(bridge, source);
+                if (outcome.category === 'ok') okCount += 1;
+                else if (outcome.category === 'empty') emptyCount += 1;
+                else errorCount += 1;
+            }
+
+            const summary = `测试完成：正常 ${okCount} · 无结果 ${emptyCount} · 报错 ${errorCount}`;
+            this.setStatus(summary);
+            showToast(summary, errorCount > 0 ? 'warning' : (emptyCount > 0 ? 'info' : 'success'), 4000);
+        } finally {
+            this.testingAll = false;
+            setButtonBusy(this.testAllButton, false, '测试中…', '测试全部');
+        }
+    }
+
+    /** 执行一次单源测试：先清旧结果，搜索后按正常 / 无结果 / 报错分类写回行内 */
+    private async executeSourceTest(
+        bridge: DownloadsBridge,
+        source: DownloadSourceInfo
+    ): Promise<SourceTestOutcome> {
+        this.clearTestResult(source.id);
+
+        const name = source.name || source.id;
+        const started = Date.now();
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+        try {
+            const result = await Promise.race([
+                bridge.search({sourceId: source.id, keyword: TEST_KEYWORD, page: 1}),
+                new Promise<never>((_, reject) => {
+                    timeoutId = setTimeout(
+                        () => reject(new Error(`请求超时（${TEST_TIMEOUT_MS / 1000} 秒）`)),
+                        TEST_TIMEOUT_MS
+                    );
+                })
+            ]);
+            const elapsedMs = Date.now() - started;
+
+            if (!result?.success) {
+                const reason = result?.error || '未知错误';
+                console.warn(
+                    `[下载源测试] 报错（失败）「${name}」（${source.id}）：${truncateTestError(reason)}（耗时 ${elapsedMs}ms）`
+                );
+                // 行内只展示截断后的报错，完整信息写入 console.error
+                console.error(`[下载源测试] 报错详情「${name}」（${source.id}）：${reason}`, result);
+                return this.applyTestOutcome(source, {
+                    category: 'error',
+                    keyword: TEST_KEYWORD,
+                    elapsedMs,
+                    count: 0,
+                    error: reason
+                });
+            }
+
+            const count = Array.isArray(result.data) ? result.data.length : 0;
+            const category: SourceTestCategory = count > 0 ? 'ok' : 'empty';
+            const label = category === 'ok' ? '正常' : '无结果';
+            console.info(
+                `[下载源测试] ${label}「${name}」（${source.id}）：关键词="${TEST_KEYWORD}" 返回 ${count} 条，耗时 ${elapsedMs}ms`
+            );
+            return this.applyTestOutcome(source, {
+                category,
+                keyword: TEST_KEYWORD,
+                elapsedMs,
+                count
+            });
+        } catch (error) {
+            const elapsedMs = Date.now() - started;
+            const reason = describeError(error);
+            console.error(
+                `[下载源测试] 报错（异常）「${name}」（${source.id}）：${reason}（耗时 ${elapsedMs}ms）`,
+                error
+            );
+            return this.applyTestOutcome(source, {
+                category: 'error',
+                keyword: TEST_KEYWORD,
+                elapsedMs,
+                count: 0,
+                error: reason
+            });
+        } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+        }
+    }
+
+    /** 把测试结果写入对应源行（分类、文案、颜色类与 tooltip） */
+    private applyTestOutcome(source: DownloadSourceInfo, outcome: SourceTestOutcome): SourceTestOutcome {
+        const element = this.testResultElements.get(source.id);
+        if (element) {
+            element.classList.remove('is-ok', 'is-empty', 'is-error');
+            element.dataset.result = outcome.category;
+            if (outcome.category === 'ok') {
+                element.textContent = '正常';
+                element.classList.add('is-ok');
+                element.title = `测试关键词“${outcome.keyword}” · 返回 ${outcome.count} 条 · 耗时 ${outcome.elapsedMs}ms`;
+            } else if (outcome.category === 'empty') {
+                element.textContent = '无结果';
+                element.classList.add('is-empty');
+                element.title = `测试关键词“${outcome.keyword}” · 返回 0 条 · 耗时 ${outcome.elapsedMs}ms`;
+            } else {
+                const reason = outcome.error || '未知错误';
+                element.textContent = `报错：${truncateTestError(reason)}`;
+                element.classList.add('is-error');
+                element.title = `测试关键词“${outcome.keyword}” · 耗时 ${outcome.elapsedMs}ms\n${reason}`;
+            }
+        }
+        return outcome;
+    }
+
+    /** 清空某个源行上一次的测试结果 */
+    private clearTestResult(sourceId: string): void {
+        const element = this.testResultElements.get(sourceId);
+        if (!element) return;
+        element.textContent = '';
+        element.title = '';
+        element.classList.remove('is-ok', 'is-empty', 'is-error');
+        delete element.dataset.result;
+    }
+
+    /** 单源测试的底部状态栏与 toast（批量测试只写行内结果和最终汇总） */
+    private reportSingleTestResult(name: string, outcome: SourceTestOutcome): void {
+        if (outcome.category === 'ok') {
+            const message = `「${name}」正常：搜索“${outcome.keyword}”返回 ${outcome.count} 条（${outcome.elapsedMs}ms）`;
+            this.setStatus(`✅ ${message}`);
+            showToast(`测试正常：返回 ${outcome.count} 条`, 'success', 3200);
+            return;
+        }
+        if (outcome.category === 'empty') {
+            const message = `「${name}」无结果：搜索“${outcome.keyword}”返回 0 条（${outcome.elapsedMs}ms）`;
+            this.setStatus(`⚠️ ${message}`);
+            showToast('测试无结果：未返回任何内容', 'info', 3200);
+            return;
+        }
+        const reason = truncateTestError(outcome.error || '未知错误');
+        this.setStatus(`❌ 「${name}」报错（${outcome.elapsedMs}ms）：${reason}`);
+        showToast(`测试报错：${reason}`, 'error', 3200);
     }
 
     private async toggleSource(
