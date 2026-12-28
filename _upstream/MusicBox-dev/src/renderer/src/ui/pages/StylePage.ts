@@ -207,16 +207,23 @@ export class StylePage extends Component {
     }
 
     private renderTrackList(tracks: RadioTrackLike[]): string {
-        return tracks.map((track, index) => `
+        return tracks.map((track, index) => {
+            // 分析快照的 title 往往只是文件名（可能含“艺术家-歌名”，顺序不固定），
+            // 展示时优先用曲库里的完整元数据，避免标题与艺术家看起来对调/重复。
+            const libraryTrack = this.libraryByPath.get(String(track.path).toLowerCase());
+            const displayTitle = libraryTrack?.title || track.title || track.path;
+            const displayArtist = libraryTrack?.artist || track.artist || '';
+            return `
             <div class="style-track-row" data-index="${index}">
                 <div>
-                    <div class="style-track-title">${this.escape(track.title || track.path)}</div>
+                    <div class="style-track-title">${this.escape(displayTitle)}</div>
                     <div class="style-track-artist">${this.escape(track.mood || '')}</div>
                 </div>
-                <div class="style-track-artist">${this.escape(track.artist || '')}</div>
+                <div class="style-track-artist">${this.escape(displayArtist)}</div>
                 <div class="style-track-meta">${track.tempo ? Math.round(track.tempo) + ' BPM' : ''}</div>
             </div>
-        `).join('');
+        `;
+        }).join('');
     }
 
     private async playGroup(startIndex: string): Promise<void> {
