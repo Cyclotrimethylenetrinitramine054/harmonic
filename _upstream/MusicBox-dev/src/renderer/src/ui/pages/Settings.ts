@@ -4,6 +4,10 @@
 
 import {showToast, theme} from '@utils/index.js';
 import type {ThemeMode} from '@utils/index.js';
+import {
+    agentApiSettingsController,
+    type AgentApiSettingsElements
+} from "@/features/settings/service";
 import {appInfoSettingsService} from "@/features/settings/service";
 import {
     audioEngineSettingsController,
@@ -126,6 +130,7 @@ class Settings extends Component {
         // 自动扫描调度都可能改它。本组件的列表只在构造时渲染过一次，故每次进入都重拉。
         scheduleIdle(() => { void this.refreshMusicFolders(); });
         scheduleIdle(() => { void this.refreshGpuAcceleration(); });
+        scheduleIdle(() => { void agentApiSettingsController.refresh(); });
         // 缓存统计只是展示信息，不阻塞设置页打开：进页面先渲染，统计回来再填。
         scheduleIdle(() => {
             void settingsToolsController.showCacheStatistics(this.getSettingsToolsElements(), {silent: true});
@@ -237,6 +242,17 @@ class Settings extends Component {
         // 调试日志开关与打开日志目录
         this.debugLogToggle = this.element.querySelector('#debug-log-toggle');
         this.openDebugLogDirBtn = this.element.querySelector('#open-debug-log-dir');
+
+        // Agent / MCP 接口设置元素
+        this.agentApiToggle = this.element.querySelector('#agent-api-toggle');
+        this.agentApiPortInput = this.element.querySelector('#agent-api-port-input');
+        this.agentApiStatus = this.element.querySelector('#agent-api-status');
+        this.agentApiTokenInput = this.element.querySelector('#agent-api-token');
+        this.agentApiCopyTokenBtn = this.element.querySelector('#agent-api-copy-token');
+        this.agentApiRotateTokenBtn = this.element.querySelector('#agent-api-rotate-token');
+        this.agentApiCopyMcpBtn = this.element.querySelector('#agent-api-copy-mcp');
+        this.agentApiCopyRestBtn = this.element.querySelector('#agent-api-copy-rest');
+        this.agentApiCopyConfigBtn = this.element.querySelector('#agent-api-copy-config');
 
         // 开发者工具按钮
         this.developerToolsBtn = this.element.querySelector('#developer-tools');
@@ -504,6 +520,9 @@ class Settings extends Component {
             });
         }
 
+        // Agent / MCP 接口设置（开关、端口、令牌与复制）
+        agentApiSettingsController.initialize(this.getAgentApiSettingsElements(), this.settingsListenerScope);
+
         // 打开调试日志目录
         if (this.openDebugLogDirBtn) {
             this.addEventListenerManaged(this.openDebugLogDirBtn, 'click', async () => {
@@ -629,6 +648,9 @@ class Settings extends Component {
         const debugLogEnabled = (this.settings as unknown as Record<string, unknown>).debugLogEnabled === true;
         if (this.debugLogToggle) this.debugLogToggle.checked = debugLogEnabled;
         void debugLogService.setEnabled(debugLogEnabled);
+
+        // Agent / MCP 接口：以主进程当前状态回填（旧版 preload 无该命名空间时显示不可用）
+        void agentApiSettingsController.refresh();
 
         this.languageSelect.value = initialValues.language;
         this.autoplayToggle.checked = initialValues.autoplay;
@@ -1117,6 +1139,20 @@ class Settings extends Component {
             exclusiveModeItem: this.exclusiveModeItem,
             wasapiShareModeSelect: this.wasapiShareModeSelect,
             wasapiShareModeItem: this.wasapiShareModeItem
+        };
+    }
+
+    private getAgentApiSettingsElements(): AgentApiSettingsElements {
+        return {
+            toggle: this.agentApiToggle,
+            portInput: this.agentApiPortInput,
+            status: this.agentApiStatus,
+            tokenInput: this.agentApiTokenInput,
+            copyTokenButton: this.agentApiCopyTokenBtn,
+            rotateTokenButton: this.agentApiRotateTokenBtn,
+            copyMcpButton: this.agentApiCopyMcpBtn,
+            copyRestButton: this.agentApiCopyRestBtn,
+            copyConfigButton: this.agentApiCopyConfigBtn
         };
     }
 

@@ -37,6 +37,14 @@ function readArgValue(argv: string[], flag: string): string | null {
 const envProbeTarget = readArgValue(process.argv, '--env-probe');
 const prepareEnvTarget = readArgValue(process.argv, '--prepare-env');
 
+// 单实例锁：必须在 applyPortablePaths() 之后（锁按 userData 区分）、app ready 之前申请。
+// 诊断模式（--env-probe / --prepare-env）不占用锁、也不受已有实例影响。
+const isDiagnosticMode = Boolean(envProbeTarget || prepareEnvTarget);
+const hasSingleInstanceLock = isDiagnosticMode || app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+    app.quit();
+}
+
 // 本机 Chromium 沙箱初始化会崩（0x80000003），打包后没有启动参数可传，
 // 这里统一关掉进程沙箱（自用本地播放器）。
 app.commandLine.appendSwitch('no-sandbox');
@@ -53,7 +61,12 @@ protocol.registerSchemesAsPrivileged([{
     }
 }]);
 
-const application = new Application();
+const application = hasSingleInstanceLock ? new Application() : null;
+
+// 第二个实例启动时：恢复并聚焦已有主窗口（启动未完成时由 Application 内部等待）
+app.on('second-instance', () => {
+    void application?.focusMainWindow();
+});
 
 // 下载源插件是第三方脚本，可能在异步回调/定时器里抛错。
 // 这里兜住，避免一个插件把整个主进程带走（只记日志，不退出）。
@@ -65,6 +78,10 @@ process.on('uncaughtException', (error) => {
 });
 
 app.whenReady().then(async () => {
+    if (!application) {
+        return;
+    }
+
     // 诊断模式：探测完 Python 环境就退出，不建窗口、不注册服务
     if (envProbeTarget) {
         try {
@@ -148,5 +165,5 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', async () => {
-    await application.stop();
+    await application?.stop();
 });

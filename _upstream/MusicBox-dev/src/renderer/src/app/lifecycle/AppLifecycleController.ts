@@ -2,6 +2,7 @@ import {updateNotificationService} from '@/features/appShell/service';
 import {cacheManager} from '@/shared/cache';
 import type {PlaybackUIFacade} from '@/app/runtime/ui/PlaybackUIFacade';
 import type {PlayMode} from '@api/types/playback';
+import {agentCommandService} from '@/features/automation/AgentCommandService';
 
 export interface InitResult {
     status: boolean;
@@ -55,6 +56,8 @@ export class AppLifecycleController {
             await app.loadInitialData();
             await this.restoreSavedVolume();
             await this.playback.restorePlaybackState();
+            // 启动恢复（队列/位置/模式）完成之后再放行 Agent 命令并通知主进程 ready
+            agentCommandService.notifyReady();
 
             app.isInitialized = true;
             app.showApp();

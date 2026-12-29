@@ -1,4 +1,6 @@
-﻿export * from './AppInfoSettingsService';
+﻿export * from './AgentApiSettingsController';
+export * from './AgentApiSettingsService';
+export * from './AppInfoSettingsService';
 export * from './AudioEngineSettingsController';
 export * from './AudioEngineSettingsService';
 export * from './CacheMaintenanceService';

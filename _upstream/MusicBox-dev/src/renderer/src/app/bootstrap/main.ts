@@ -4,6 +4,7 @@
 
 import '@utils/index.js';
 import '@api/api';
+import {agentCommandService} from '@/features/automation/AgentCommandService';
 
 import '@utils/md5';
 import '@utils/shortcuts/ShortcutConfig';
@@ -48,5 +49,8 @@ import '@ui/dialogs/MusicLibrarySelectionDialog';
 import '@ui/dialogs/RenamePlaylistDialog';
 
 import './app';
+
+// 在 @api/api 绑定播放运行时之后监听主进程的 Agent 请求；真正放行要等 AppLifecycleController 初始化完成。
+agentCommandService.start();
 
 console.log('✅ MusicBox 应用已通过 Vite 加载完成');

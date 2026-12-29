@@ -1266,6 +1266,72 @@
                             </div>
                         </div>
 
+                        <!-- Agent / MCP 接口：仅本机 127.0.0.1，Bearer 令牌鉴权 -->
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">Agent / MCP 接口</label>
+                                <p class="item-description">开启后在本机 127.0.0.1 提供 MCP 与 REST 接口，供 Agent 控制播放、查询曲库；所有请求需携带 Bearer 令牌，默认开启</p>
+                            </div>
+                            <div class="item-control">
+                                <div class="toggle-switch">
+                                    <input type="checkbox" id="agent-api-toggle" class="toggle-input">
+                                    <label for="agent-api-toggle" class="toggle-label"></label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">监听端口</label>
+                                <p class="item-description">1024–65535，默认 39821；端口被占用时自动回退，以状态行的实际端口为准</p>
+                            </div>
+                            <div class="item-control">
+                                <input type="number" id="agent-api-port-input" class="settings-select agent-api-port-input"
+                                       min="1024" max="65535" step="1" inputmode="numeric" spellcheck="false" autocomplete="off">
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">运行状态</label>
+                                <p class="item-description" id="agent-api-status">读取中…</p>
+                            </div>
+                        </div>
+
+                        <div class="settings-item agent-api-token-item">
+                            <div class="item-info">
+                                <label class="item-label">访问令牌</label>
+                                <p class="item-description">Agent 请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>，请勿分享给他人；轮换后旧令牌立即失效</p>
+                            </div>
+                            <div class="item-control">
+                                <input type="text" id="agent-api-token" class="settings-select agent-api-token-input"
+                                       readonly spellcheck="false" autocomplete="off" aria-label="Agent / MCP 访问令牌">
+                                <button class="settings-button secondary" id="agent-api-copy-token" type="button">复制令牌</button>
+                                <button class="settings-button secondary" id="agent-api-rotate-token" type="button">轮换令牌</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">连接地址</label>
+                                <p class="item-description">MCP 客户端填 MCP 地址（Streamable HTTP）；REST 客户端以 REST 地址为基地址，均需带令牌</p>
+                            </div>
+                            <div class="item-control agent-api-copy-control">
+                                <button class="settings-button secondary" id="agent-api-copy-mcp" type="button" title="复制 MCP 地址">复制 MCP 地址</button>
+                                <button class="settings-button secondary" id="agent-api-copy-rest" type="button" title="复制 REST 地址">复制 REST 地址</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">MCP 配置 JSON</label>
+                                <p class="item-description">复制通用 MCP 客户端配置（含 url 与 Authorization 请求头）</p>
+                            </div>
+                            <div class="item-control">
+                                <button class="settings-button secondary" id="agent-api-copy-config" type="button">复制配置 JSON</button>
+                            </div>
+                        </div>
+
                         <div class="settings-item">
                             <div class="item-info">
                                 <label class="item-label">打开日志目录</label>

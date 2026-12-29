@@ -33,6 +33,37 @@ function normalizeRadioPath(filePath: string): string {
 /** 同一次切歌在引擎回调与 API 主动 emit 之间可能相隔几十到几百毫秒，窗口内视为同一次 */
 const TRACK_CHANGED_DEDUPE_MS = 1200;
 
+/** 一次电台重排的结构化结果（供 Agent 桥接等调用方区分「没重排」与「重排失败/超时」） */
+export interface RadioReorderOutcome {
+    /** 本次调用是否真正启动了重排流程 */
+    started: boolean;
+    /** 是否成功应用了新的队列顺序 */
+    applied: boolean;
+    reason:
+        | 'completed'
+        | 'not-radio'
+        | 'planner-unavailable'
+        | 'missing-seed'
+        | 'queue-too-short'
+        | 'busy'
+        | 'empty-picks'
+        | 'stale'
+        | 'seed-mismatch'
+        | 'empty-mapped'
+        | 'first-mismatch'
+        | 'apply-failed'
+        | 'failed';
+    poolCount: number;
+    chainCount: number;
+    leftoverCount: number;
+}
+
+/** waitForRadioReorder 的返回：completed=false 表示等待超时（重排本身仍在后台继续） */
+export interface RadioReorderWaitResult {
+    completed: boolean;
+    outcome: RadioReorderOutcome | null;
+}
+
 export class MusicBoxAPI extends EventEmitter {
     isInitialized: boolean;
     private readonly playbackRuntimeState: PlaybackRuntimeState;
@@ -57,6 +88,9 @@ export class MusicBoxAPI extends EventEmitter {
     private lastTrackChangedAt = 0;
     private radioExploreTimer: ReturnType<typeof setTimeout> | null = null;
     private radioReorderTimer: ReturnType<typeof setTimeout> | null = null;
+    private radioReorderInFlight: Promise<void> | null = null;
+    private radioReorderRevision = 0;
+    private lastRadioReorderOutcome: RadioReorderOutcome | null = null;
 
     constructor() {
         super();
@@ -942,43 +976,93 @@ export class MusicBoxAPI extends EventEmitter {
      * 关键点：不把队列换成全库链路，只重排已有曲目；
      * 没分析过的曲目（没有向量，排不进去）按原顺序补到队尾，一首都不丢。
      */
-    async regenerateRadioQueue(seedPathOverride?: string): Promise<void> {
-        if (this.radioQueueBuilding || this.playMode !== 'radio') return;
+    regenerateRadioQueue(seedPathOverride?: string): Promise<void> {
+        return this.startRadioReorder(seedPathOverride);
+    }
+
+    /** 记录 in-flight Promise，供 waitForRadioReorder 与 Agent 桥接等待落定 */
+    private startRadioReorder(seedPathOverride?: string): Promise<void> {
+        if (this.radioReorderInFlight) return this.radioReorderInFlight;
+        this.radioReorderRevision += 1;
+        const task = this.performRadioReorder(seedPathOverride)
+            .then((outcome) => {
+                this.lastRadioReorderOutcome = outcome;
+            })
+            .finally(() => {
+                if (this.radioReorderInFlight === task) {
+                    this.radioReorderInFlight = null;
+                }
+            });
+        this.radioReorderInFlight = task;
+        return task;
+    }
+
+    private async performRadioReorder(seedPathOverride?: string): Promise<RadioReorderOutcome> {
+        const queuePathCount = this.playlist
+            .map((track) => String(track?.filePath ?? ''))
+            .filter((path) => path.length > 0)
+            .length;
+
+        if (this.radioQueueBuilding) {
+            return {started: false, applied: false, reason: 'busy', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
+        }
+        if (this.playMode !== 'radio') {
+            return {started: false, applied: false, reason: 'not-radio', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
+        }
         if (!this.radioPlanner.available) {
             console.warn('⚠️ 电台数据不可用，跳过重排');
-            return;
+            return {started: false, applied: false, reason: 'planner-unavailable', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
         }
         const currentTrack = this.playbackRuntimeState.currentTrack;
         const seedPath = seedPathOverride || String(currentTrack?.filePath ?? '');
-        if (!seedPath) return;
+        if (!seedPath) {
+            return {started: false, applied: false, reason: 'missing-seed', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
+        }
         const queuePaths = this.playlist
             .map((track) => String(track?.filePath ?? ''))
             .filter((path) => path.length > 0);
-        if (queuePaths.length < 2) return;
+        if (queuePaths.length < 2) {
+            return {started: false, applied: false, reason: 'queue-too-short', poolCount: queuePaths.length, chainCount: 0, leftoverCount: 0};
+        }
 
+        const baseOutcome: RadioReorderOutcome = {
+            started: true,
+            applied: false,
+            reason: 'failed',
+            poolCount: queuePaths.length,
+            chainCount: 0,
+            leftoverCount: 0
+        };
         this.radioQueueBuilding = true;
         const startedAt = Date.now();
         try {
             const picks = await this.radioPlanner.buildPlaylist(seedPath, undefined, queuePaths);
-            if (this.playMode !== 'radio' || picks.length === 0) return;
+            if (this.playMode !== 'radio') {
+                return {...baseOutcome, reason: 'not-radio'};
+            }
+            if (picks.length === 0) {
+                return {...baseOutcome, reason: 'empty-picks'};
+            }
 
             // 生成期间可能已经切歌 / 切模式：结果只对「当时那首、电台模式」有效，
             // 否则 index 0 会和实际在播的曲目错位，表现为队列混乱
             if (String(this.playbackRuntimeState.currentTrack?.filePath ?? '') !== seedPath) {
                 console.log('📻 电台重排已过期（期间切歌），丢弃');
-                return;
+                return {...baseOutcome, reason: 'stale'};
             }
             // 种子必须还在分析快照里，否则链路会从别的歌开始
             if (normalizeRadioPath(picks[0].path) !== normalizeRadioPath(seedPath)) {
                 console.warn('⚠️ 当前曲目不在分析快照中，保持原队列不动');
-                return;
+                return {...baseOutcome, reason: 'seed-mismatch'};
             }
 
             const mapped = await this.mapPicksToTracks(picks);
-            if (mapped.length === 0) return;
+            if (mapped.length === 0) {
+                return {...baseOutcome, reason: 'empty-mapped'};
+            }
             if (normalizeRadioPath(String(mapped[0].filePath)) !== normalizeRadioPath(seedPath)) {
                 console.warn('⚠️ 电台重排首曲不在曲库，保持原队列不动');
-                return;
+                return {...baseOutcome, reason: 'first-mismatch'};
             }
 
             // 没有被排进链路的曲目（例如未分析过的）原序补到队尾，保证队列不丢歌
@@ -988,19 +1072,109 @@ export class MusicBoxAPI extends EventEmitter {
             );
             const tracks = [...mapped, ...leftovers];
 
+            // mapPicksToTracks 也是异步的：写入队列前再确认一次模式与种子仍然有效，
+            // 避免等待期间切模式/切歌后把过期链路覆盖到当前队列上
+            if (this.playMode !== 'radio') {
+                return {...baseOutcome, reason: 'not-radio'};
+            }
+            if (String(this.playbackRuntimeState.currentTrack?.filePath ?? '') !== seedPath) {
+                console.log('📻 电台重排已过期（期间切歌），丢弃');
+                return {...baseOutcome, reason: 'stale'};
+            }
+
             // 链首就是当前曲目，索引设为 0 不会打断正在播放的音频（引擎只更新队列）
             this.radioApplying = true;
-            await this.setPlaylist(tracks, 0);
+            const applied = await this.setPlaylist(tracks, 0);
+            if (!applied) {
+                return {
+                    ...baseOutcome,
+                    reason: 'apply-failed',
+                    chainCount: mapped.length,
+                    leftoverCount: leftovers.length
+                };
+            }
             console.log(
                 `📻 相似电台：已按相似度重排 ${mapped.length} 首` +
                 (leftovers.length ? `，未分析曲目 ${leftovers.length} 首置于队尾` : '') +
                 `（耗时 ${Date.now() - startedAt} ms）`
             );
+            return {
+                started: true,
+                applied: true,
+                reason: 'completed',
+                poolCount: queuePaths.length,
+                chainCount: mapped.length,
+                leftoverCount: leftovers.length
+            };
         } catch (error) {
             console.warn('⚠️ 相似电台重排失败:', error);
+            return {...baseOutcome, reason: 'failed'};
         } finally {
             this.radioApplying = false;
             this.radioQueueBuilding = false;
+        }
+    }
+
+    /** 最近一次电台重排（含未启动原因）；从未触发过时为 null */
+    getLastRadioReorderOutcome(): RadioReorderOutcome | null {
+        return this.lastRadioReorderOutcome;
+    }
+
+    getRadioReorderRevision(): number {
+        return this.radioReorderRevision;
+    }
+
+    isRadioReorderInFlight(): boolean {
+        return this.radioReorderInFlight !== null;
+    }
+
+    /**
+     * 取消尚未触发的电台重排定时器（探索度 500ms 防抖、loadTrack 后 200ms 防抖）。
+     * 仅供 Agent 播放编排等需要「显式触发且只重排一次」的调用方使用；不影响已在进行的重排。
+     */
+    cancelScheduledRadioReorders(): void {
+        if (this.radioExploreTimer !== null) {
+            clearTimeout(this.radioExploreTimer);
+            this.radioExploreTimer = null;
+        }
+        if (this.radioReorderTimer !== null) {
+            clearTimeout(this.radioReorderTimer);
+            this.radioReorderTimer = null;
+        }
+    }
+
+    /**
+     * 等待当前进行中的电台重排结束（不取消重排本身）。
+     * - 有进行中的重排：等它完成；超过 timeoutMs 返回 {completed:false, outcome:null}。
+     * - 没有进行中的重排：传入 sinceRevision 且 revision 未变化 → {completed:true, outcome:null}
+     *   （说明期间没有新的重排被触发）；否则返回最近一次重排结果。
+     */
+    async waitForRadioReorder(timeoutMs = 10000, sinceRevision?: number): Promise<RadioReorderWaitResult> {
+        const inFlight = this.radioReorderInFlight;
+        if (!inFlight) {
+            if (typeof sinceRevision === 'number' && sinceRevision === this.radioReorderRevision) {
+                return {completed: true, outcome: null};
+            }
+            return {completed: true, outcome: this.lastRadioReorderOutcome};
+        }
+
+        const waitMs = Number.isFinite(timeoutMs) ? Math.max(0, Math.floor(timeoutMs)) : 10000;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+            const timedOut = await Promise.race([
+                inFlight.then(() => false),
+                new Promise<boolean>((resolve) => {
+                    timer = setTimeout(() => resolve(true), waitMs);
+                })
+            ]);
+            if (timedOut) {
+                return {completed: false, outcome: null};
+            }
+            return {completed: true, outcome: this.lastRadioReorderOutcome};
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
         }
     }
 

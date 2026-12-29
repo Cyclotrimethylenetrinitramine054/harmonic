@@ -47,6 +47,30 @@ interface ElectronAppAPI {
     openThirdPartyNotices(): Promise<{ success: boolean, error?: string, path?: string }>;
 }
 
+/** 内置 Agent / MCP 接口设置视图（与主进程 agent/contracts.ts 的 AgentApiSettingsView 对齐） */
+interface AgentApiSettingsView {
+    enabled: boolean;
+    port: number;
+    running: boolean;
+    actualPort: number | null;
+    mcpUrl: string | null;
+    restBase: string | null;
+    token: string;
+    error?: string;
+}
+
+/** 主进程 → 渲染进程的 Agent 桥请求 */
+interface AgentBridgeRequest {
+    id: string;
+    method: string;
+    params: unknown;
+}
+
+/** 渲染进程 → 主进程的 Agent 桥响应 */
+type AgentBridgeResponsePayload =
+    | { id: string; ok: true; result: unknown }
+    | { id: string; ok: false; error: { code: string; message: string; details?: unknown } };
+
 /**
  * Electron API 类型定义
  */
@@ -202,6 +226,20 @@ interface ElectronAPI {
 
     // 应用控制
     app: ElectronAppAPI;
+
+    // 内置 Agent / MCP 接口设置（设置页使用）
+    agentApi: {
+        getSettings: () => Promise<AgentApiSettingsView>;
+        updateSettings: (patch: { enabled?: boolean; port?: number }) => Promise<AgentApiSettingsView>;
+        rotateToken: () => Promise<AgentApiSettingsView>;
+    };
+
+    // 内置 Agent 接口：主进程 ↔ 主窗口渲染进程的请求/响应桥
+    agentBridge: {
+        onRequest: (callback: (request: AgentBridgeRequest) => void) => Unsubscribe;
+        respond: (payload: AgentBridgeResponsePayload) => void;
+        notifyReady: () => void;
+    };
 }
 
 declare global {

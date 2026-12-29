@@ -1158,3 +1158,33 @@ select.settings-select {
     width: 200px;
     font-family: var(--font-family);
 }
+
+// ---------- Agent / MCP 接口（高级设置） ----------
+// 令牌行：说明占满整行，下面一行放令牌输入框与复制/轮换按钮
+.settings-sections-container .settings-item.agent-api-token-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+
+  .item-info {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+
+  .item-control {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    width: 100%;
+  }
+}
+
+.settings-sections-container .agent-api-port-input {
+  width: 120px;
+}
+
+.settings-sections-container .agent-api-token-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+}

@@ -635,6 +635,57 @@ contextBridge.exposeInMainWorld('electronAPI', {
         storageUpdate: (extensionId: string, scope: string, key: string, value: unknown) =>
             ipcRenderer.invoke('extensions:storageUpdate', extensionId, scope, key, value),
     },
-});
 
+    // 内置 Agent / MCP 接口设置（仅主窗口设置页使用）
+    agentApi: {
+        getSettings: () => ipcRenderer.invoke('agentApi:getSettings'),
+        updateSettings: (patch: { enabled?: boolean; port?: number }) =>
+            ipcRenderer.invoke('agentApi:updateSettings', patch),
+        rotateToken: () => ipcRenderer.invoke('agentApi:rotateToken'),
+    },
+
+    // 内置 Agent 接口：主进程 ↔ 主窗口渲染进程的请求/响应桥
+    // 仅转发约定的三条通道，不接受任意 channel 参数。
+    agentBridge: {
+        onRequest: (callback: (request: { id: string; method: string; params: unknown }) => void) => {
+            const wrappedCallback = (_event: unknown, request: any) => {
+                // 不把 IPC event 暴露给渲染端，只传约定的请求字段
+                const payload = {
+                    id: typeof request?.id === 'string' ? request.id : '',
+                    method: typeof request?.method === 'string' ? request.method : '',
+                    params: request?.params ?? null
+                };
+                try {
+                    callback(payload);
+                } catch (error: any) {
+                    console.error('Agent 请求处理失败:', error);
+                    if (payload.id) {
+                        ipcRenderer.send('agent:response', {
+                            id: payload.id,
+                            ok: false,
+                            error: {
+                                code: 'INTERNAL',
+                                message: error?.message ? String(error.message) : String(error)
+                            }
+                        });
+                    }
+                }
+            };
+            ipcRenderer.on('agent:request', wrappedCallback);
+            return () => {
+                ipcRenderer.removeListener('agent:request', wrappedCallback);
+            };
+        },
+        respond: (payload: { id: string; ok: true; result: unknown } | {
+            id: string;
+            ok: false;
+            error: { code: string; message: string; details?: unknown };
+        }) => {
+            ipcRenderer.send('agent:response', payload);
+        },
+        notifyReady: () => {
+            ipcRenderer.send('agent:ready');
+        }
+    },
+});
 

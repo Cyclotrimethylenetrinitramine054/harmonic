@@ -13,6 +13,7 @@ import {registerAudioStreamProtocol} from '../services/audio/AudioStreamProtocol
 import {getPortableLayout} from './PortablePaths';
 import {LabelOverrideService} from '../services/labels/LabelOverrideService';
 import {resolveShippedRadioDir} from '../services/radio/RadioDataBootstrap';
+import type {AgentApiController} from '../agent/AgentApiController';
 
 /**
  * 性能计时器
@@ -55,6 +56,9 @@ export class Application {
     private isInitialized = false;
     private isConfigured = false;
     private perfTimer = new PerformanceTimer();
+    private agentApiController: AgentApiController | null = null;
+    private isStarted = false;
+    private startWaiters: Array<() => void> = [];
 
     constructor() {
         this.container = new ServiceContainer();
@@ -95,6 +99,13 @@ export class Application {
             await this.windowManager.createMainWindow();
             this.perfTimer.mark('window');
 
+            // 4.5 启动内嵌 Agent API（窗口已创建；监听失败只记录状态，不阻塞应用启动）
+            try {
+                await this.agentApiController?.start();
+            } catch (error) {
+                console.error('❌ Agent API 启动失败:', error);
+            }
+
             this.isInitialized = true;
 
             const windowTime = this.perfTimer.measure('窗口显示总耗时', 'start');
@@ -113,6 +124,17 @@ export class Application {
         } catch (error) {
             console.error('❌ 应用启动失败:', error);
             throw error;
+        } finally {
+            this.markStarted();
+        }
+    }
+
+    private markStarted(): void {
+        this.isStarted = true;
+        const waiters = this.startWaiters;
+        this.startWaiters = [];
+        for (const resolve of waiters) {
+            resolve();
         }
     }
 
@@ -316,6 +338,7 @@ export class Application {
             {LabelController},
             {AnalysisController},
             {DownloadController},
+            {AgentApiController},
             {DownloadSourceManager},
             {SimilarityService},
             {AnalysisRunner},
@@ -346,6 +369,7 @@ export class Application {
             import('../controllers/LabelController'),
             import('../controllers/AnalysisController'),
             import('../controllers/DownloadController'),
+            import('../agent/AgentApiController'),
             import('../services/downloads/DownloadSourceManager'),
             import('../services/radio/SimilarityService'),
             import('../services/analysis/AnalysisRunner'),
@@ -399,6 +423,24 @@ export class Application {
             void radioSimilarity.reload();
         });
 
+        const libraryController = new LibraryController(
+            libraryCacheManager, metadataHandler, networkDriveManager,
+            networkFileAdapter, this.windowManager, parseMetadata, audioController.state
+        );
+        const settingsController = new SettingsController();
+        const analysisController = new AnalysisController(analysisRunner);
+        const agentApiController = new AgentApiController({
+            userDataDir: getPortableLayout().userDataDir,
+            appVersion: this.resolveAppVersion(),
+            windowManager: this.windowManager,
+            libraryCacheManager,
+            similarity: radioSimilarity,
+            libraryController,
+            settingsController,
+            analysisController
+        });
+        this.agentApiController = agentApiController;
+
         const startupControllers = [
             new WindowController(this.windowManager),
             new AppController(this.windowManager),
@@ -409,12 +451,9 @@ export class Application {
             new BenchmarkController(),
             new DesktopLyricsController(this.windowManager),
             new NetworkController(networkDriveManager, networkFileAdapter, this.windowManager),
-            new LibraryController(
-                libraryCacheManager, metadataHandler, networkDriveManager,
-                networkFileAdapter, this.windowManager, parseMetadata, audioController.state
-            ),
+            libraryController,
             new SystemController(),
-            new SettingsController(),
+            settingsController,
             new MemoryController(),
             new HardwareAccelerationController(),
             new GlobalShortcutsController(this.windowManager),
@@ -426,8 +465,9 @@ export class Application {
             new HttpServerController(),
             new RadioController(radioSimilarity),
             new LabelController(labelOverrides, radioSimilarity),
-            new AnalysisController(analysisRunner),
-            new DownloadController(downloadSources)
+            analysisController,
+            new DownloadController(downloadSources),
+            agentApiController
         ];
 
         for (const controller of startupControllers) {
@@ -440,12 +480,34 @@ export class Application {
     }
 
     /**
+     * 应用版本号：打包版取 Electron 读到的 package version；
+     * 开发版 Electron 的 app.getVersion() 返回的是 Electron 自身版本（如 41.2.1），改读工程 package.json。
+     */
+    private resolveAppVersion(): string {
+        if (app.isPackaged) return app.getVersion();
+        try {
+            const pkg = require('../../../package.json') as {version?: unknown};
+            if (pkg && typeof pkg.version === 'string' && pkg.version) return pkg.version;
+        } catch {
+            // 读不到工程 package.json 时退回 Electron 的版本值
+        }
+        return app.getVersion();
+    }
+
+    /**
      * 停止应用
      */
     async stop(): Promise<void> {
         console.log('🛑 应用关闭中...');
 
         try {
+            // 停止内嵌 Agent API（关闭端口、清理本进程发现文件、注销桥）
+            try {
+                await this.agentApiController?.stop();
+            } catch (error) {
+                console.error('❌ 停止 Agent API 失败:', error);
+            }
+
             // 停止自动扫描
             if (this.container.isInstantiated('autoScanScheduler')) {
                 const scheduler = this.container.getSync<any>('autoScanScheduler');
@@ -481,5 +543,35 @@ export class Application {
      */
     async createMainWindow(): Promise<void> {
         await this.windowManager.createMainWindow();
+    }
+
+    /**
+     * 第二个实例启动时恢复并聚焦已有主窗口（见 main.ts 的 second-instance）；
+     * 启动尚未完成时先等待 start() 收尾；窗口已销毁则重建。
+     */
+    async focusMainWindow(): Promise<void> {
+        if (!this.isStarted) {
+            await new Promise<void>(resolve => {
+                this.startWaiters.push(resolve);
+            });
+        }
+        const win = this.windowManager.getMainWindow();
+        if (win && !win.isDestroyed()) {
+            if (win.isMinimized()) win.restore();
+            if (!win.isVisible()) win.show();
+            win.focus();
+            return;
+        }
+        if (!this.isInitialized) return;
+        try {
+            const created = await this.windowManager.createMainWindow();
+            if (created && !created.isDestroyed()) {
+                if (created.isMinimized()) created.restore();
+                created.show();
+                created.focus();
+            }
+        } catch (error) {
+            console.error('❌ 聚焦主窗口失败:', error);
+        }
     }
 }
