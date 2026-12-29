@@ -1,0 +1,126 @@
+// 搜索历史下拉：挂在 .search-container 内、紧贴搜索框下方。
+// .search-container 本身是 position: relative 且 -webkit-app-region: no-drag，
+// 下拉只需声明自己的 no-drag 与高于输入框/图标的层级即可。
+
+.search-history {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: -8px;
+  right: -8px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--border-radius-md);
+  box-shadow: var(--shadow-medium);
+  color: var(--color-text);
+  -webkit-app-region: no-drag;
+  pointer-events: auto;
+  user-select: none;
+
+  // display: flex 会覆盖浏览器对 [hidden] 的 display: none，必须显式补回
+  &[hidden] {
+    display: none;
+  }
+}
+
+.search-history-header {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--color-text-secondary);
+}
+
+.search-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.search-history-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+
+  &:hover {
+    background: var(--color-hover);
+  }
+
+  &.is-active {
+    background: rgba(var(--color-primary-rgb), 0.14);
+    color: var(--color-primary);
+  }
+}
+
+.search-history-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.search-history-remove {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: background-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+
+  &:hover {
+    opacity: 1;
+    background: rgba(var(--color-error-rgb), 0.12);
+    color: var(--color-danger);
+  }
+}
+
+.search-history-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-border);
+}
+
+.search-history-clear {
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+
+  &:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}

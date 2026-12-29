@@ -27,25 +27,13 @@
         <!-- Navigation bar -->
         <nav id="navbar" class="navbar">
             <div class="navbar-content">
-                <div class="navbar-left">
-                    <button class="nav-button" id="back-btn" disabled>
-                        <svg class="icon" viewBox="0 0 24 24">
-                            <path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/>
-                        </svg>
-                    </button>
-                    <button class="nav-button" id="forward-btn" disabled>
-                        <svg class="icon" viewBox="0 0 24 24">
-                            <path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/>
-                        </svg>
-                    </button>
-                </div>
-
                 <div class="navbar-center">
                     <div class="search-container">
                         <input type="text" id="search-input" placeholder="搜索..." class="search-input">
                         <svg class="search-icon" viewBox="0 0 24 24">
                             <path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
                         </svg>
+                        <div class="search-history" id="search-history" hidden></div>
                     </div>
                 </div>
 
@@ -1027,6 +1015,19 @@
                                 <div class="toggle-switch">
                                     <input type="checkbox" id="auto-scan-toggle" class="toggle-input">
                                     <label for="auto-scan-toggle" class="toggle-label"></label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">添加新歌后自动分析</label>
+                                <p class="item-description">扫描文件夹、刷新曲库或导入新歌后，自动分析新歌的情绪 / 风格 / BPM（需要分析环境可用）</p>
+                            </div>
+                            <div class="item-control">
+                                <div class="toggle-switch">
+                                    <input type="checkbox" id="auto-analyze-toggle" class="toggle-input">
+                                    <label for="auto-analyze-toggle" class="toggle-label"></label>
                                 </div>
                             </div>
                         </div>

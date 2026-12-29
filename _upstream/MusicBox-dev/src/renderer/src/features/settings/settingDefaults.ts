@@ -11,6 +11,7 @@ import type {MusicBoxSettings} from '@api/types/settings';
 
 export const DEFAULT_AUTOPLAY = false;
 export const DEFAULT_REMEMBER_POSITION = true;
+export const DEFAULT_AUTO_ANALYZE_NEW_TRACKS = true;
 
 function readBoolean(
     settings: MusicBoxSettings | null | undefined,
@@ -34,4 +35,14 @@ export function resolveAutoplay(settings: MusicBoxSettings | null | undefined): 
 /** 是否记住队列与播放位置（未设置过时按默认 true） */
 export function resolveRememberPosition(settings: MusicBoxSettings | null | undefined): boolean {
     return readBoolean(settings, 'rememberPosition', DEFAULT_REMEMBER_POSITION);
+}
+
+/**
+ * 添加新歌后是否自动开始分析（未设置过时按默认 true）。
+ *
+ * 读取入口在 features/radio/autoAnalysis.ts，使用 localStorage 里的 musicbox-settings；
+ * 只有用户手动关闭过才会是 false。
+ */
+export function resolveAutoAnalyzeNewTracks(settings: MusicBoxSettings | null | undefined): boolean {
+    return readBoolean(settings, 'autoAnalyzeNewTracks', DEFAULT_AUTO_ANALYZE_NEW_TRACKS);
 }

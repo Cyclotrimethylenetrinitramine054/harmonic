@@ -37,8 +37,6 @@ class Navigation extends Component {
     removeNetworkDriveDisconnectedListener: Unsubscribe | null = null;
     isMaximized = false;
 
-    backBtn!: HTMLElement | null;
-    forwardBtn!: HTMLElement | null;
     settingsBtn!: HTMLElement;
     themeToggle!: HTMLElement;
     lightIcon!: HTMLElement;
@@ -90,8 +88,6 @@ class Navigation extends Component {
     setupElements(): void {
         const navbar = this.element as HTMLElement;
 
-        this.backBtn = navbar.querySelector('#back-btn');
-        this.forwardBtn = navbar.querySelector('#forward-btn');
         this.settingsBtn = navbar.querySelector('#settings-btn') as HTMLElement;
         this.themeToggle = navbar.querySelector('#theme-toggle') as HTMLElement;
         this.lightIcon = this.themeToggle.querySelector('.light-icon') as HTMLElement;

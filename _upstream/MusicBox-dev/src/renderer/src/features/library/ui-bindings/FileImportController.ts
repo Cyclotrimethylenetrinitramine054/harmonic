@@ -1,5 +1,7 @@
 import {showToast} from '@utils/index.js';
+import type {Track} from '@api/types/library';
 import {libraryDataService} from "@/features/library/service/LibraryDataService";
+import {requestAutoAnalysisAfterLibraryChange} from "@/features/radio/autoAnalysis";
 
 export interface FileImportHost {
     addManagedEventListener(
@@ -52,8 +54,13 @@ export class FileImportController {
 
             this.app.showScanProgress();
             showedProgress = true;
+            const beforeTracks = await this.readTracksSnapshot();
             const success = await libraryDataService.scanDirectory(folderPath);
             if (success) {
+                const afterTracks = await this.readTracksSnapshot();
+                if (beforeTracks && afterTracks) {
+                    requestAutoAnalysisAfterLibraryChange(beforeTracks, afterTracks);
+                }
                 showToast(await this.buildScanSuccessMessage(), 'success');
             } else {
                 showToast('音乐目录扫描失败：请检查目录权限或文件格式', 'error', 3000);
@@ -89,6 +96,8 @@ export class FileImportController {
         try {
             const filePaths = await this.integrations.openFiles();
             if (filePaths.length > 0) {
+                // 只有确实新增了曲目才触发自动分析：以导入前后的曲库快照为准
+                const beforeTracks = await this.readTracksSnapshot();
                 let successCount = 0;
                 for (const filePath of filePaths) {
                     const metadata = await libraryDataService.getTrackMetadata(filePath);
@@ -102,6 +111,10 @@ export class FileImportController {
                 }
 
                 if (successCount > 0) {
+                    const afterTracks = await this.readTracksSnapshot();
+                    if (beforeTracks && afterTracks) {
+                        requestAutoAnalysisAfterLibraryChange(beforeTracks, afterTracks);
+                    }
                     showToast(`成功添加 ${successCount} 首音乐`, 'success');
                 } else {
                     showToast('添加音乐失败', 'error');
@@ -193,8 +206,13 @@ export class FileImportController {
     async scanDirectory(directoryPath: string): Promise<void> {
         try {
             this.app.showInfo('扫描音乐文件...');
+            const beforeTracks = await this.readTracksSnapshot();
             const success = await libraryDataService.scanDirectory(directoryPath);
             if (success) {
+                const afterTracks = await this.readTracksSnapshot();
+                if (beforeTracks && afterTracks) {
+                    requestAutoAnalysisAfterLibraryChange(beforeTracks, afterTracks);
+                }
                 this.app.showSuccess('音乐目录扫描完成');
             } else {
                 this.app.showError('扫描失败');
@@ -202,6 +220,16 @@ export class FileImportController {
         } catch (error) {
             console.error('扫描失败：', error);
             this.app.showError('扫描失败');
+        }
+    }
+
+    /** 读取曲库快照；失败返回 null（拿不到操作前基线时不触发自动分析，避免误把整个曲库当新增） */
+    private async readTracksSnapshot(): Promise<Track[] | null> {
+        try {
+            return await libraryDataService.getTracks();
+        } catch (error) {
+            console.warn('⚠️ [App] 读取曲库曲目快照失败:', error);
+            return null;
         }
     }
 

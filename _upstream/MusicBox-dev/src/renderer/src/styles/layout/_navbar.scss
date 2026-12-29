@@ -15,10 +15,17 @@
 .navbar-content {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--spacing-sm);
   height: 100%;
   padding: 0 var(--spacing-md);
+
+  // 左侧透明占位：与 .navbar-right 等量伸缩，把搜索区稳定地顶在窗口正中。
+  // 占位节点没有内容、也不声明 no-drag，空白区域仍然属于窗口拖拽区。
+  &::before {
+    content: '';
+    flex: 1 1 0;
+    min-width: 0;
+  }
 
   // 拖拽区域样式
   &:not(:has(button:hover)):not(:has(input:hover)):not(:has(.search-container:hover)) {
@@ -26,30 +33,33 @@
   }
 }
 
-.navbar-left,
+// 右侧按钮组：自身不声明 no-drag（只有 .nav-button 才是 no-drag），
+// 因此按钮之间/按钮组中未被按钮占据的空白仍可拖动窗口。
 .navbar-right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--spacing-xs);
-  -webkit-app-region: no-drag;
+  flex: 1 1 0;
+  min-width: max-content;
 }
 
 .navbar-center {
-  flex: 1;
+  // 不参与两侧的等量伸缩：保持内容宽度上限，两侧由占位与按钮组平分。
+  flex: 0 1 480px;
+  min-width: 0;
   display: flex;
   justify-content: center;
   align-items: center;
   max-width: 480px;
   margin: 0 var(--spacing-lg);
-  // 拖拽区里的子元素必须显式 no-drag，否则鼠标按下会被窗口拖拽吞掉；
-  // pointer-events / z-index 是兜底：哪怕未来叠了透明层，也优先把指针交给搜索框。
+  // 整层保持导航栏的 drag：搜索框两侧的留白必须是可拖拽区，
+  // 只有真正的交互控件（.search-container 及其内部）才声明 no-drag。
   position: relative;
   z-index: 2;
-  -webkit-app-region: no-drag;
-  pointer-events: auto;
 }
 
-// 导航按钮：后退/前进、搜索、主题、窗口控制统一尺寸
+// 导航按钮：搜索、主题、窗口控制统一尺寸
 .nav-button {
   width: 30px;
   height: 30px;
@@ -59,6 +69,8 @@
   justify-content: center;
   flex: 0 0 auto;
   color: var(--color-text-secondary);
+  // 仅按钮本身不参与窗口拖拽，按钮组之外的空白仍可拖动。
+  -webkit-app-region: no-drag;
   transition: background-color var(--transition-fast), color var(--transition-fast);
 
   &:hover:not(:disabled) {
@@ -100,13 +112,14 @@
   }
 }
 
-// 搜索：未聚焦时保持低调（无底色、无边框），聚焦才展开并显形
+// 搜索：默认就有可见边框与轻底色，悬停/聚焦时逐级加强
 .search-container {
   position: relative;
   z-index: 1;
   width: 200px;
   max-width: 100%;
   transition: width var(--transition-normal);
+  // 搜索框及历史下拉是交互控件，显式 no-drag；外层 .navbar-center 的空白保持可拖拽。
   -webkit-app-region: no-drag;
   pointer-events: auto;
 
@@ -122,8 +135,8 @@
   width: 100%;
   height: 30px;
   padding: 0 var(--spacing-sm) 0 30px;
-  background: transparent;
-  border: 1px solid transparent;
+  background: var(--color-secondary-bg);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   color: var(--color-text);
   font-size: 13px;
@@ -134,20 +147,22 @@
   -webkit-app-region: no-drag;
   pointer-events: auto;
   transition: background-color var(--transition-fast), border-color var(--transition-fast),
-  width var(--transition-normal);
+  box-shadow var(--transition-fast), width var(--transition-normal);
 
   &::placeholder {
     color: var(--color-text-secondary);
   }
 
   &:hover {
-    border-color: var(--color-border);
+    background: var(--color-hover);
+    border-color: rgba(var(--color-primary-rgb), 0.45);
   }
 
   &:focus {
     outline: none;
-    background: var(--color-secondary-bg);
-    border-color: var(--color-border);
+    background: var(--color-surface);
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 2px rgba(var(--color-primary-rgb), 0.18);
   }
 }
 

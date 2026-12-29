@@ -552,11 +552,12 @@ class HomePage extends Component {
                                 </svg>
                                 <span>扫描文件夹</span>
                             </button>
-                            <button class="home-action" id="add-files-btn">
+                            <button class="home-action" id="refresh-library-btn"
+                                    title="重新扫描已添加的音乐文件夹，查找新歌">
                                 <svg viewBox="0 0 24 24" aria-hidden="true">
-                                    <path d="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"/>
+                                    <path d="M17.65,6.35C16.2,4.9 14.21,4 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20C15.73,20 18.84,17.45 19.73,14H17.65C16.83,16.33 14.61,18 12,18A6,6 0 0,1 6,12A6,6 0 0,1 12,6C13.66,6 15.14,6.69 16.22,7.78L13,11H20V4L17.65,6.35Z"/>
                                 </svg>
-                                <span>添加文件</span>
+                                <span>刷新曲库</span>
                             </button>
                             <button class="home-action" id="analyze-home-btn" data-role="analyze-btn"
                                     title="分析曲库（情绪 / 风格 / BPM）">
@@ -636,7 +637,7 @@ class HomePage extends Component {
                     }
 
                     const total = result.tracks.length;
-                    const added = total - beforeCount;
+                    const added = typeof result.added === 'number' ? result.added : Math.max(0, total - beforeCount);
                     showToast(
                         added > 0
                             ? `扫描完成：新增 ${added} 首，曲库共 ${total} 首`
@@ -661,44 +662,64 @@ class HomePage extends Component {
             });
         }
 
-        // 添加文件按钮
-        const addFilesBtn = this.container.querySelector('#add-files-btn') as HTMLButtonElement | null;
-        if (addFilesBtn) {
-            addFilesBtn.addEventListener('click', async () => {
-                const labelEl = addFilesBtn.querySelector('span');
-                const originalLabel = labelEl?.textContent ?? '添加文件';
-                addFilesBtn.disabled = true;
-                addFilesBtn.classList.add('is-scanning');
-                if (labelEl) labelEl.textContent = '导入中…';
+        // 刷新曲库按钮：重新扫描已登记的音乐文件夹
+        const refreshBtn = this.container.querySelector('#refresh-library-btn') as HTMLButtonElement | null;
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', async () => {
+                const labelEl = refreshBtn.querySelector('span');
+                const originalLabel = labelEl?.textContent ?? '刷新曲库';
+                // 立刻进入「刷新中」：禁用按钮 + 换文案，避免连点重复扫描
+                refreshBtn.disabled = true;
+                refreshBtn.classList.add('is-scanning');
+                if (labelEl) labelEl.textContent = '刷新中…';
 
                 try {
                     const beforeCount = this.tracks?.length ?? 0;
-                    const result = await homeLibraryActionService.addMusicFiles();
-                    const added = result.tracks.length - beforeCount;
+                    const result = await homeLibraryActionService.refreshLibrary();
 
-                    // 取消 / 未选中任何文件：静默
-                    // 成功 / 失败的提示由底层导入流程（FileImportController）统一给出，这里不重复弹
-                    if (result.changed && added !== 0) {
+                    if (result.noFolders) {
+                        showToast('还没有添加音乐文件夹，请先点击「扫描文件夹」', 'info', 3200);
+                        return;
+                    }
+
+                    if (result.failed) {
+                        showToast('刷新失败：已添加的音乐文件夹无法读取或解析，请重试', 'error', 3000);
+                        return;
+                    }
+
+                    const total = result.tracks.length;
+                    const added = typeof result.added === 'number' ? result.added : Math.max(0, total - beforeCount);
+                    const failedFolders = result.failedFolders ?? 0;
+                    const failureNote = failedFolders > 0 ? `（${failedFolders} 个文件夹扫描失败）` : '';
+                    showToast(
+                        added > 0
+                            ? `刷新完成：新增 ${added} 首，曲库共 ${total} 首${failureNote}`
+                            : `刷新完成：没有发现新歌曲，曲库共 ${total} 首${failureNote}`,
+                        failedFolders > 0 ? 'info' : 'success',
+                        3000
+                    );
+
+                    if (result.changed) {
                         this.tracks = result.tracks;
                         this.render();
                     }
                 } catch (error) {
-                    console.error('❌ 添加文件失败:', error);
-                    showToast('添加文件失败，请重试', 'error', 3000);
+                    console.error('❌ 刷新曲库失败:', error);
+                    showToast('刷新失败：目录读取或解析出错，请重试', 'error', 3000);
                 } finally {
-                    addFilesBtn.disabled = false;
-                    addFilesBtn.classList.remove('is-scanning');
-                    const restoreEl = addFilesBtn.querySelector('span');
+                    // 异常 / 成功都要复原，别让按钮卡在刷新中
+                    refreshBtn.disabled = false;
+                    refreshBtn.classList.remove('is-scanning');
+                    const restoreEl = refreshBtn.querySelector('span');
                     if (restoreEl) restoreEl.textContent = originalLabel;
                 }
             });
-
-            // 首页每次 render 都会重建 DOM：分析按钮必须重新绑定（控制器内部幂等）
-            bindAnalysisButton();
         }
+
+        // 首页每次 render 都会重建 DOM：分析按钮必须重新绑定（控制器内部幂等）
+        bindAnalysisButton();
     }
 }
 
 export {HomePage};
-
 

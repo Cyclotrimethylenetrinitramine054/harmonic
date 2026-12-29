@@ -1,12 +1,17 @@
 import {cacheManager} from "@/shared/cache";
 import type {MusicBoxSettings} from "@api/types/settings";
-import {DEFAULT_AUTOPLAY, DEFAULT_REMEMBER_POSITION} from "@/features/settings/settingDefaults";
+import {
+    DEFAULT_AUTOPLAY,
+    DEFAULT_AUTO_ANALYZE_NEW_TRACKS,
+    DEFAULT_REMEMBER_POSITION
+} from "@/features/settings/settingDefaults";
 
 export type SettingValue = string | number | boolean | object | null | undefined;
 
 export interface SettingsInitialValues {
     language: string;
     autoplay: boolean;
+    autoAnalyzeNewTracks: boolean;
     rememberPosition: boolean;
     desktopLyrics: boolean;
     statistics: boolean;
@@ -61,6 +66,7 @@ class SettingsStore {
             language: this.getString(settings, 'language', 'zh-CN'),
             // 默认开启：打开应用就接着上次的队列继续放；未显式设置时按默认值判断
             autoplay: this.getBoolean(settings, 'autoplay', DEFAULT_AUTOPLAY),
+            autoAnalyzeNewTracks: this.getBoolean(settings, 'autoAnalyzeNewTracks', DEFAULT_AUTO_ANALYZE_NEW_TRACKS),
             rememberPosition: this.getBoolean(settings, 'rememberPosition', DEFAULT_REMEMBER_POSITION),
             desktopLyrics: this.getBoolean(settings, 'desktopLyrics', true),
             statistics: this.getBoolean(settings, 'statistics', true),

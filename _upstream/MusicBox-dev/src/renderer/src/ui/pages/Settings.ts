@@ -47,6 +47,9 @@ import {
 import {Component} from "@ui/base/Component";
 import {debugLogService} from "@/features/settings/service/DebugLogService";
 import type {MusicBoxSettings} from "@api/types/settings";
+import type {Track} from "@api/types/library";
+import {libraryDataService} from "@/features/library/service/LibraryDataService";
+import {requestAutoAnalysisAfterLibraryChange} from "@/features/radio/autoAnalysis";
 
 const getInputTarget = (event: Event): HTMLInputElement => event.target as HTMLInputElement;
 const getSelectTarget = (event: Event): HTMLSelectElement => event.target as HTMLSelectElement;
@@ -185,6 +188,7 @@ class Settings extends Component {
         this.trayCloseBehaviorItem = this.element.querySelector('#tray-close-behavior-item');
         this.trayStartMinimizedItem = this.element.querySelector('#tray-start-minimized-item');
         this.autoScanToggle = this.element.querySelector('#auto-scan-toggle');
+        this.autoAnalyzeToggle = this.element.querySelector('#auto-analyze-toggle');
         this.selectFolderBtn = this.element.querySelector('#select-folder-btn');
         this.musicFoldersContainer = this.element.querySelector('#music-folders-container');
         this.musicFoldersList = this.element.querySelector('#music-folders-list');
@@ -398,6 +402,13 @@ class Settings extends Component {
         this.addEventListenerManaged(this.autoScanToggle, 'change', async (e: Event) => {
             await this.handleAutoScanToggle(getInputTarget(e).checked);
         });
+
+        // 添加新歌后自动分析：纯渲染端设置，触发逻辑在 features/radio/autoAnalysis.ts
+        if (this.autoAnalyzeToggle) {
+            this.addEventListenerManaged(this.autoAnalyzeToggle, 'change', (e: Event) => {
+                this.updateSetting('autoAnalyzeNewTracks', getInputTarget(e).checked);
+            });
+        }
 
         // 按钮事件
         this.addEventListenerManaged(this.selectFolderBtn, 'click', async () => {
@@ -629,6 +640,9 @@ class Settings extends Component {
         this.albumsPageToggle.checked = initialValues.albumsPage;
         this.showTrackCoversToggle.checked = initialValues.showTrackCovers;
         this.gaplessPlaybackToggle.checked = initialValues.gaplessPlayback;
+        if (this.autoAnalyzeToggle) {
+            this.autoAnalyzeToggle.checked = initialValues.autoAnalyzeNewTracks;
+        }
 
         // 初始化音乐文件夹和自动扫描设置
         this.initializeMusicFoldersAndAutoScan();
@@ -929,10 +943,26 @@ class Settings extends Component {
         }
     }
 
+    /** 读取曲库快照；失败返回 null（拿不到操作前基线时不触发自动分析） */
+    private async readTracksSnapshot(): Promise<Track[] | null> {
+        try {
+            return await libraryDataService.getTracks();
+        } catch (error) {
+            console.warn('⚠️ Settings: 读取曲库曲目快照失败:', error);
+            return null;
+        }
+    }
+
     async handleAddMusicFolder(): Promise<void> {
+        const beforeTracks = await this.readTracksSnapshot();
         const folders = await musicFolderSettingsController.addMusicFolder();
         if (folders) {
             this.renderMusicFolders(folders);
+            // 添加文件夹时若确认并扫描入库，按实际新增曲目触发自动分析（取消扫描则无新增，不会触发）
+            const afterTracks = await this.readTracksSnapshot();
+            if (beforeTracks && afterTracks) {
+                requestAutoAnalysisAfterLibraryChange(beforeTracks, afterTracks);
+            }
         }
     }
 
@@ -1102,4 +1132,3 @@ class Settings extends Component {
 }
 
 export {Settings};
-

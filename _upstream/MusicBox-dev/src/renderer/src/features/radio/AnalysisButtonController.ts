@@ -94,8 +94,57 @@ function isFixable(state: AnalysisEnvironment['state']): boolean {
 // 顶栏图标按钮 + 首页 / 风格页的「分析曲库」按钮共用同一套逻辑
 const ANALYZE_BUTTON_SELECTOR = '#analyze-btn, [data-role="analyze-btn"]';
 
+interface AnalysisButtonBinding {
+    button: HTMLButtonElement;
+    startPolling: (options?: {silent?: boolean}) => void;
+    isPolling: () => boolean;
+    dispose: () => void;
+}
+
+// 首页 / 风格页每次 render 都会重建 DOM，旧按钮断开后要及时清理定时器与浮层
+const analysisButtonBindings = new Set<AnalysisButtonBinding>();
+/** 当前分析是否由「添加新歌后自动分析」等外部入口拉起（静默轮询，不弹进度浮层） */
+let externalAnalysisInProgress = false;
+/** 同一轮分析可能被顶栏 + 首页/风格页多个按钮同时轮询，完成提示去重 */
+let lastFinishNoticeKey = '';
+let lastFinishNoticeAt = 0;
+const FINISH_NOTICE_DEDUPE_MS = 4000;
+
+function shouldNotifyAnalysisFinish(status: AnalysisStatus): boolean {
+    const key = [status.stage, status.message, status.discovered ?? '', status.pending ?? '', status.skipped ?? ''].join('|');
+    const now = Date.now();
+    if (key === lastFinishNoticeKey && now - lastFinishNoticeAt < FINISH_NOTICE_DEDUPE_MS) {
+        return false;
+    }
+    lastFinishNoticeKey = key;
+    lastFinishNoticeAt = now;
+    return true;
+}
+
+function pruneDisconnectedAnalysisButtons(): void {
+    for (const binding of Array.from(analysisButtonBindings)) {
+        if (binding.button.isConnected) continue;
+        binding.dispose();
+        analysisButtonBindings.delete(binding);
+    }
+}
+
+/**
+ * 外部入口（添加新歌后自动分析）启动分析后调用：
+ * 让已绑定的分析按钮进入忙碌态并开始静默轮询，顶栏 / 首页的按钮状态会跟着更新。
+ * 不显示 ProgressOverlay（只有用户手动点击分析按钮才显示进度浮层）。
+ */
+export function notifyAnalysisStartedExternally(): void {
+    externalAnalysisInProgress = true;
+    pruneDisconnectedAnalysisButtons();
+    analysisButtonBindings.forEach((binding) => {
+        binding.startPolling({silent: true});
+    });
+}
+
 export function bindAnalysisButton(): void {
     const bind = (): void => {
+        pruneDisconnectedAnalysisButtons();
         document.querySelectorAll<HTMLButtonElement>(ANALYZE_BUTTON_SELECTOR).forEach((button) => {
             bindAnalysisButtonElement(button);
         });
@@ -116,6 +165,7 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
     button.dataset.analysisBound = '1';
 
     let timer: ReturnType<typeof setInterval> | null = null;
+        let silentPolling = false;
         // 长任务进度浮层：准备环境用全屏遮罩，分析曲库用右下角卡片
         const overlay = new ProgressOverlay();
 
@@ -128,6 +178,8 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
                 clearInterval(timer);
                 timer = null;
             }
+            silentPolling = false;
+            externalAnalysisInProgress = false;
             button.disabled = false;
             button.classList.remove('busy');
             // 环境不可用且无法自动准备时，保留原因提示，避免悬停又回到默认文案
@@ -137,14 +189,18 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
             } else {
                 button.title = DEFAULT_TITLE;
             }
-            if (status.stage === 'done') {
-                // 用统计数字说话：本次重算多少 / 跳过多少，别再只说「快照已更新」
-                showToast(finishText(status), 'success', 3600);
-            } else if (status.stage === 'empty') {
-                // 曲库为空不是故障：给一句能照做的提示，别用红色「分析失败」吓人
-                showToast(status.message || '曲库为空：请先添加音乐文件夹并扫描', 'info', 4200);
-            } else if (status.stage === 'error') {
-                showToast(`分析失败：${status.message || '未知错误'}`, 'error', 4000);
+            if (status.stage === 'done' || status.stage === 'empty' || status.stage === 'error') {
+                if (shouldNotifyAnalysisFinish(status)) {
+                    if (status.stage === 'done') {
+                        // 用统计数字说话：本次重算多少 / 跳过多少，别再只说「快照已更新」
+                        showToast(finishText(status), 'success', 3600);
+                    } else if (status.stage === 'empty') {
+                        // 曲库为空不是故障：给一句能照做的提示，别用红色「分析失败」吓人
+                        showToast(status.message || '曲库为空：请先添加音乐文件夹并扫描', 'info', 4200);
+                    } else {
+                        showToast(`分析失败：${status.message || '未知错误'}`, 'error', 4000);
+                    }
+                }
             }
         };
 
@@ -156,10 +212,12 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
                 if (status.preparing) {
                     button.title = lastLine ? `准备分析环境（${lastLine}）` : '准备分析环境…';
                     if (lastLine) button.dataset.hint = lastLine;
-                    if (!overlay.visible) {
-                        overlay.show({title: '正在准备分析环境', steps: PREPARE_STEPS, blocking: true});
+                    if (!silentPolling) {
+                        if (!overlay.visible) {
+                            overlay.show({title: '正在准备分析环境', steps: PREPARE_STEPS, blocking: true});
+                        }
+                        overlay.update(resolveStepIndex(lastLine ?? '', PREPARE_STEPS), status.log);
                     }
-                    overlay.update(resolveStepIndex(lastLine ?? '', PREPARE_STEPS), status.log);
                     return;
                 }
                 if (status.running) {
@@ -170,11 +228,13 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
                         ? `分析中（${STAGE_LABELS[status.stage]}）· ${formatCounts(counts)}`
                         : `分析中（${STAGE_LABELS[status.stage]}）…`;
                     if (lastLine) button.dataset.hint = lastLine;
-                    if (!overlay.visible) {
-                        overlay.show({title: '正在分析曲库', steps: ANALYZE_STEPS, blocking: false});
+                    if (!silentPolling) {
+                        if (!overlay.visible) {
+                            overlay.show({title: '正在分析曲库', steps: ANALYZE_STEPS, blocking: false});
+                        }
+                        if (counts) overlay.setTitle(`正在分析曲库 · ${formatCounts(counts)}`);
+                        overlay.update(status.stage === 'exporting' ? 1 : 0, status.log);
                     }
-                    if (counts) overlay.setTitle(`正在分析曲库 · ${formatCounts(counts)}`);
-                    overlay.update(status.stage === 'exporting' ? 1 : 0, status.log);
                     return;
                 }
                 finish(status);
@@ -183,13 +243,16 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
             }
         };
 
-        const startPolling = (): void => {
+        const startPolling = (options?: {silent?: boolean}): void => {
             button.disabled = true;
             button.classList.add('busy');
+            silentPolling = Boolean(options?.silent);
             if (timer !== null) clearInterval(timer);
             timer = setInterval(() => {
                 void poll();
             }, POLL_INTERVAL_MS);
+            // 立即拉一次状态，避免按钮短时间内停在旧标题上
+            void poll();
         };
 
         /** 弹确认框；dialogs 宿主未就绪时回退到原生 confirm，别让点击静默失败 */
@@ -271,6 +334,19 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
             showToast(environment.details || reason, 'error', 5000);
         };
 
+        analysisButtonBindings.add({
+            button,
+            startPolling: (options) => startPolling(options),
+            isPolling: () => timer !== null,
+            dispose: () => {
+                if (timer !== null) {
+                    clearInterval(timer);
+                    timer = null;
+                }
+                overlay.hide();
+            }
+        });
+
         button.addEventListener('click', async () => {
             if (button.disabled) return;
             button.disabled = true;
@@ -298,13 +374,20 @@ function bindAnalysisButtonElement(button: HTMLButtonElement): void {
         void bridge.status().then((status) => {
             const environment = status.environment;
             if (status.running || status.preparing) {
-                startPolling();
-            } else if (environment && status.canPrepare === false && environment.state !== 'ready') {
-                // 不能自动修复：悬停即可看到原因（点击会给同样的 toast）
-                button.title = envTitle(environment);
-            } else if (!status.root) {
-                // 不锁死按钮：点下去会给出明确原因，避免「点了没反应」
-                button.title = '分析新歌（未找到分析工程目录，点击查看原因）';
+                startPolling({silent: externalAnalysisInProgress});
+            } else {
+                // 初始查询可能返回旧快照：已有按钮在轮询时不要清掉外部自动分析的静默标记
+                const hasActivePolling = Array.from(analysisButtonBindings).some((binding) => binding.isPolling());
+                if (!hasActivePolling) {
+                    externalAnalysisInProgress = false;
+                }
+                if (environment && status.canPrepare === false && environment.state !== 'ready') {
+                    // 不能自动修复：悬停即可看到原因（点击会给同样的 toast）
+                    button.title = envTitle(environment);
+                } else if (!status.root) {
+                    // 不锁死按钮：点下去会给出明确原因，避免「点了没反应」
+                    button.title = '分析新歌（未找到分析工程目录，点击查看原因）';
+                }
             }
         }).catch((error: unknown) => {
             console.warn('⚠️ 读取分析状态失败:', error);

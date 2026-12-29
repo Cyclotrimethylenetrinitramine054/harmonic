@@ -12,6 +12,8 @@ export interface DesktopLyricsSettings {
 export interface MusicBoxSettings {
     rememberPosition?: boolean;
     autoplay?: boolean;
+    /** 添加新歌后自动分析（默认开启，可在设置页关闭） */
+    autoAnalyzeNewTracks?: boolean;
     desktopLyrics?: boolean;
     desktopLyricsSettings?: DesktopLyricsSettings;
     networkDriveEnabled?: boolean;
