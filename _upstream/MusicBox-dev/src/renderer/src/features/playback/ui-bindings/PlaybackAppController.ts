@@ -44,10 +44,32 @@ export class PlaybackAppController {
         if (!tracks || tracks.length === 0) return;
 
         try {
-            await this.playTrackFromPlaylist(tracks[0], 0, tracks);
+            const startIndex = this.pickPlayAllStartIndex(tracks);
+            await this.playTrackFromPlaylist(tracks[startIndex], startIndex, tracks);
         } catch (error) {
             app.showError('播放失败，请重试');
         }
+    }
+
+    /**
+     * 电台模式下「播放全部」从歌单里随机挑一首作为起点（尽量避开正在播放的曲目），
+     * 随后的 loadTrack 会以它为种子重排电台队列；其他模式仍从第一首开始。
+     */
+    private pickPlayAllStartIndex(tracks: Track[]): number {
+        if (tracks.length <= 1) return 0;
+
+        const snapshot = this.integrations.getPlaybackSnapshot();
+        if (snapshot.playMode !== 'radio') return 0;
+
+        const currentPath = snapshot.currentTrack?.filePath;
+        const candidates: number[] = [];
+        for (let index = 0; index < tracks.length; index++) {
+            if (!currentPath || tracks[index].filePath !== currentPath) {
+                candidates.push(index);
+            }
+        }
+        const pool = candidates.length > 0 ? candidates : tracks.map((_, index) => index);
+        return pool[Math.floor(Math.random() * pool.length)];
     }
 
     async handleTrackPlayed(track: Track, _index: number): Promise<void> {

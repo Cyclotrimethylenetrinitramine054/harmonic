@@ -957,6 +957,7 @@ export class MusicBoxAPI extends EventEmitter {
         if (queuePaths.length < 2) return;
 
         this.radioQueueBuilding = true;
+        const startedAt = Date.now();
         try {
             const picks = await this.radioPlanner.buildPlaylist(seedPath, undefined, queuePaths);
             if (this.playMode !== 'radio' || picks.length === 0) return;
@@ -992,7 +993,8 @@ export class MusicBoxAPI extends EventEmitter {
             await this.setPlaylist(tracks, 0);
             console.log(
                 `📻 相似电台：已按相似度重排 ${mapped.length} 首` +
-                (leftovers.length ? `，未分析曲目 ${leftovers.length} 首置于队尾` : '')
+                (leftovers.length ? `，未分析曲目 ${leftovers.length} 首置于队尾` : '') +
+                `（耗时 ${Date.now() - startedAt} ms）`
             );
         } catch (error) {
             console.warn('⚠️ 相似电台重排失败:', error);

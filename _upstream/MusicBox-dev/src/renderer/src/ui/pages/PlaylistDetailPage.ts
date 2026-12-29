@@ -48,6 +48,12 @@ class PlaylistDetailPage extends Component {
     private documentClickHandler: ((event: Event) => void) | null;
     private listenersSetup = false;
     private coverDisplayPreferenceUnsubscribe: Unsubscribe | null = null;
+    private coverObserver: IntersectionObserver | null = null;
+    private readonly coverQueue: PlaylistDetailTrack[] = [];
+    private readonly queuedCoverPaths = new Set<string>();
+    private readonly loadingCoverPaths = new Set<string>();
+    private activeCoverLoads = 0;
+    private readonly maxActiveCoverLoads = 3;
 
     constructor(container: string | Element | null) {
         super(container);
@@ -81,7 +87,6 @@ class PlaylistDetailPage extends Component {
         // 每次显示新歌单时刷新数据和视图，事件由容器级委托保持稳定
         await this.loadPlaylistCover();
         await this.loadPlaylistTracks();
-        this.render();
 
         // 平滑显示页面
         if (this.element instanceof HTMLElement) {
@@ -98,6 +103,9 @@ class PlaylistDetailPage extends Component {
         this.isVisible = false;
         this.currentPlaylist = null;
         this.tracks = [];
+        this.disconnectCoverObserver();
+        this.coverQueue.length = 0;
+        this.queuedCoverPaths.clear();
 
         this.hideCoverContextMenu();
 
@@ -107,6 +115,9 @@ class PlaylistDetailPage extends Component {
     }
 
     destroy(): void {
+        this.disconnectCoverObserver();
+        this.coverQueue.length = 0;
+        this.queuedCoverPaths.clear();
         if (this.coverDisplayPreferenceUnsubscribe) {
             this.coverDisplayPreferenceUnsubscribe();
             this.coverDisplayPreferenceUnsubscribe = null;
@@ -257,6 +268,7 @@ class PlaylistDetailPage extends Component {
             </div>
         `;
 
+        this.observePendingCovers();
     }
 
     setupEventListeners(): void {
@@ -608,7 +620,7 @@ class PlaylistDetailPage extends Component {
                             </div>
                             ${this.showCovers ? `
                             <div class="track-cell cell-cover">
-                                <img class="track-cover" src="${this.getTrackCover(track)}" alt="封面" data-file-path="${this.escapeHtml(track.filePath || '')}" loading="lazy" onerror="this.src='assets/images/default-cover.svg'">
+                                <img class="track-cover" src="${this.getTrackCover(track)}" alt="封面" data-file-path="${this.escapeHtml(track.filePath || '')}" data-cover-pending="${track.cover ? '0' : '1'}" loading="lazy" onerror="this.src='assets/images/default-cover.svg'">
                             </div>
                             ` : ''}
                             <div class="track-cell cell-title">
@@ -843,67 +855,126 @@ class PlaylistDetailPage extends Component {
     }
 
     getTrackCover(track: PlaylistDetailTrack): string {
-        // 优先使用已缓存的封面
+        // 只读取已缓存的封面：缺失的封面由 IntersectionObserver 在行进入视口后
+        // 排队加载，避免打开歌单时一次性对整张列表发起上百个封面解析请求。
         if (track.cover && typeof track.cover === 'string') {
             return track.cover;
         }
-
-        // 异步获取封面，先返回默认封面
-        this.loadTrackCoverAsync(track);
         return 'assets/images/default-cover.svg';
     }
 
-    async loadTrackCoverAsync(track: PlaylistDetailTrack): Promise<void> {
-        try {
-            // 使用requestIdleCallback优化性能，在浏览器空闲时加载封面
-            const loadCover = async () => {
-                const coverResult = await coverLookupService.getCover(
-                    track.title, track.artist, track.album, track.filePath
-                ) as CoverResult;
+    /** 观察当前渲染出的无封面行：只有进入视口（含上下缓冲）的曲目才加载封面 */
+    private observePendingCovers(): void {
+        this.disconnectCoverObserver();
+        if (!this.container || !this.showCovers) return;
 
-                if (coverResult.success && coverResult.imageUrl && typeof coverResult.imageUrl === 'string') {
-                    // // 确保路径格式正确，处理路径
-                    let coverUrl = coverResult.imageUrl;
+        const pendingImages = this.container.querySelectorAll<HTMLImageElement>(
+            '.track-row .track-cover[data-cover-pending="1"]'
+        );
+        if (pendingImages.length === 0) return;
 
-                    // 处理本地文件路径格式
-                    if (coverResult.type === 'local-file' && coverResult.filePath) {
-                        if (!coverUrl.startsWith('file://')) {
-                            coverUrl = coverResult.filePath.replace(/\\/g, '/');
-                            if (!coverUrl.startsWith('/')) {
-                                coverUrl = '/' + coverUrl;
-                            }
-                            coverUrl = `file://${coverUrl}`;
-                        }
-                    }
-
-                    // 更新track对象的封面信息
-                    track.cover = coverUrl;
-
-                    // 使用requestAnimationFrame确保DOM更新在下一帧进行
-                    this.requestAnimationFrameManaged(() => {
-                        if (!this.container) return;
-                        const trackRows = this.container.querySelectorAll('.track-row');
-                        trackRows.forEach((row, index) => {
-                            const trackRow = row as HTMLElement;
-                            if (parseInt(trackRow.dataset.trackIndex || '0') === index && this.tracks[index] === track) {
-                                const coverImg = trackRow.querySelector<HTMLImageElement>('.track-cover');
-                                if (coverImg) {
-                                    coverImg.src = track.cover || 'assets/images/default-cover.svg';
-                                }
-                            }
-                        });
-                    });
-                } else {
-                    console.warn(`⚠️ PlaylistDetailPage: 封面加载失败 - ${track.title}:`, coverResult.error || '未知错误');
+        const observer = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const img = entry.target as HTMLImageElement;
+                observer.unobserve(img);
+                const filePath = img.dataset.filePath || '';
+                const track = this.tracks.find((item) => item.filePath === filePath);
+                if (track && !track.cover) {
+                    this.scheduleCoverLoad(track);
                 }
-            };
+            }
+        }, {root: null, rootMargin: '240px 0px', threshold: 0.01});
 
-            this.requestIdleCallbackManaged(() => {
-                void loadCover();
-            });
-        } catch (error) {
-            console.warn('PlaylistDetailPage: 加载封面失败:', error);
+        pendingImages.forEach((img) => observer.observe(img));
+        this.coverObserver = observer;
+    }
+
+    private disconnectCoverObserver(): void {
+        if (this.coverObserver) {
+            this.coverObserver.disconnect();
+            this.coverObserver = null;
         }
+    }
+
+    /** 排队加载封面：最多同时 3 个，避免并发 IPC / 内嵌封面解码占满主进程 */
+    private scheduleCoverLoad(track: PlaylistDetailTrack): void {
+        const filePath = String(track.filePath ?? '');
+        if (!filePath || track.cover) return;
+        if (this.loadingCoverPaths.has(filePath) || this.queuedCoverPaths.has(filePath)) return;
+
+        this.queuedCoverPaths.add(filePath);
+        this.coverQueue.push(track);
+        this.drainCoverQueue();
+    }
+
+    private drainCoverQueue(): void {
+        if (!this.isVisible) return;
+        while (this.activeCoverLoads < this.maxActiveCoverLoads && this.coverQueue.length > 0) {
+            const track = this.coverQueue.shift();
+            if (!track) break;
+            const filePath = String(track.filePath ?? '');
+            this.queuedCoverPaths.delete(filePath);
+            if (!filePath || track.cover || this.loadingCoverPaths.has(filePath)) continue;
+
+            this.loadingCoverPaths.add(filePath);
+            this.activeCoverLoads++;
+            void this.fetchTrackCover(track).finally(() => {
+                this.loadingCoverPaths.delete(filePath);
+                this.activeCoverLoads--;
+                this.drainCoverQueue();
+            });
+        }
+    }
+
+    private async fetchTrackCover(track: PlaylistDetailTrack): Promise<void> {
+        try {
+            const coverResult = await coverLookupService.getCover(
+                track.title, track.artist, track.album, track.filePath
+            ) as CoverResult;
+
+            if (!coverResult.success || !coverResult.imageUrl || typeof coverResult.imageUrl !== 'string') {
+                console.warn(`⚠️ PlaylistDetailPage: 封面加载失败 - ${track.title}:`, coverResult.error || '未知错误');
+                return;
+            }
+
+            let coverUrl = coverResult.imageUrl;
+            // 手动封面走 blob: URL，只有「裸路径」才需要补 file:// 前缀
+            if (coverResult.type === 'local-file' && coverResult.filePath
+                && !/^(?:blob|data|https?|file):/i.test(coverUrl)) {
+                coverUrl = coverResult.filePath.replace(/\\/g, '/');
+                if (!coverUrl.startsWith('/')) {
+                    coverUrl = '/' + coverUrl;
+                }
+                coverUrl = `file://${coverUrl}`;
+            }
+
+            track.cover = coverUrl;
+            // 加载期间页面可能已重新渲染出新的 track 对象：同步给当前列表里的同路径曲目
+            const liveTrack = this.tracks.find((item) => item.filePath === track.filePath);
+            if (liveTrack) {
+                liveTrack.cover = coverUrl;
+                this.requestAnimationFrameManaged(() => this.updateTrackCoverInDOM(liveTrack));
+            }
+        } catch (error) {
+            console.warn(`PlaylistDetailPage: 加载封面失败 - ${track.title}:`, error);
+        }
+    }
+
+    private updateTrackCoverInDOM(track: PlaylistDetailTrack): void {
+        if (!this.container || !track.cover) return;
+        const coverUrl = track.cover;
+        const rows = this.container.querySelectorAll<HTMLElement>('.track-row');
+        rows.forEach((row) => {
+            const index = Number.parseInt(row.dataset.trackIndex || '', 10);
+            if (Number.isNaN(index) || this.tracks[index] !== track) return;
+            const coverImg = row.querySelector<HTMLImageElement>('.track-cover');
+            if (!coverImg) return;
+            // 列表重渲染后行可能已指向别的曲目，按路径二次校验
+            if ((coverImg.dataset.filePath || '') !== (track.filePath || '')) return;
+            coverImg.removeAttribute('data-cover-pending');
+            coverImg.src = coverUrl;
+        });
     }
 
     // 渲染歌单封面
