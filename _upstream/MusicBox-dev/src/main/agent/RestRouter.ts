@@ -42,7 +42,9 @@ export const AGENT_REST_ROUTES: readonly ToolRoute[] = [
     {method: 'POST', path: '/api/v1/player/queue/insert-next', tool: 'playback_insert_next'},
     {method: 'POST', path: '/api/v1/player/queue/jump', tool: 'playback_jump_to'},
     {method: 'POST', path: '/api/v1/player/queue/remove', tool: 'playback_remove_from_queue'},
-    {method: 'GET', path: '/api/v1/player/operation', tool: 'playback_get_operation'}
+    {method: 'GET', path: '/api/v1/player/operation', tool: 'playback_get_operation'},
+    {method: 'POST', path: '/api/v1/player/cancel-pending', tool: 'playback_cancel_pending'},
+    {method: 'GET', path: '/api/v1/player/wait', tool: 'playback_wait_for_change'}
 ];
 
 export interface RestHttpResult {
@@ -129,6 +131,7 @@ export function httpStatusForToolError(code: string): number {
         case 'PLAYLIST_AMBIGUOUS':
         case 'QUEUE_EMPTY':
         case 'BUSY':
+        case 'CANCELLED':
             return 409;
         case 'UNAUTHORIZED':
             return 401;

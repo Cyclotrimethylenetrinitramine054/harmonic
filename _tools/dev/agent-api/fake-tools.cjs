@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * 假工具实现（P1：26 个工具 = 原 19 + 5 个播放队列/操作查询工具 + 2 个 job_status/job_cancel）。
- * 给 ToolRegistry 注册全部 26 个工具的假 handler，返回固定假数据或按参数触发业务错误；
+ * 假工具实现（P0 + P1：28 个工具 = 原 19 + 5 个 P0 播放队列/操作查询工具 + 2 个 job_status/job_cancel
+ * + 2 个播放可靠性工具 playback_cancel_pending / playback_wait_for_change）。
+ * 给 ToolRegistry 注册全部 28 个工具的假 handler，返回固定假数据或按参数触发业务错误；
  * 供 test-protocol.cjs、test-mcp-client.mjs、test-dsh-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
  */
 
@@ -32,7 +33,9 @@ const EXPECTED_TOOL_NAMES = [
     'playback_remove_from_queue',
     'playback_get_operation',
     'job_status',
-    'job_cancel'
+    'job_cancel',
+    'playback_cancel_pending',
+    'playback_wait_for_change'
 ];
 
 const ADMIN_ONLY_TOOL_NAMES = ['library_add_tracks', 'library_add_folder', 'analysis_run'];
@@ -67,6 +70,7 @@ function buildFakeHandlers(ToolError) {
             if (args.text === 'timeout') throw new ToolError('TIMEOUT', 'slow');
             if (args.text === 'ambiguous') throw new ToolError('PLAYLIST_AMBIGUOUS', 'ambiguous');
             if (args.text === 'queue-empty') throw new ToolError('QUEUE_EMPTY', 'empty queue');
+            if (args.text === 'cancelled') throw new ToolError('CANCELLED', 'command superseded', {reason: 'superseded'});
             if (args.text === 'slow') return new Promise(resolve => setTimeout(() => resolve({slow: true}), 500));
             return {total: 1, offset: 0, limit: 50, items: [], echo: args};
         },
@@ -123,6 +127,13 @@ function buildFakeHandlers(ToolError) {
             startedAt: '2026-01-01T00:00:00.000Z',
             cancelRequested: true,
             cancelNote: '已请求取消：当前批次结束后停止',
+            echo: args
+        }),
+        playback_cancel_pending: args => ({cancelledCount: 0, cancelled: [], echo: args}),
+        playback_wait_for_change: args => ({
+            changed: false,
+            revision: args.sinceRevision ?? 0,
+            state: {isPlaying: false, revision: args.sinceRevision ?? 0},
             echo: args
         })
     };

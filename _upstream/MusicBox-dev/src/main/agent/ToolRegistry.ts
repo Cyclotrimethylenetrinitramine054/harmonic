@@ -176,7 +176,8 @@ function objectSchema(
 }
 
 /**
- * 全部对外工具定义（26 个；19 个基线 + 5 个 P0 播放/操作工具 + 2 个 P1 长任务工具 job_status/job_cancel）。
+ * 全部对外工具定义（28 个；19 个基线 + 5 个 P0 播放/操作工具 + 2 个 P1 长任务工具 job_status/job_cancel
+ * + 2 个 P1 播放可靠性工具 playback_cancel_pending / playback_wait_for_change）。
  * 修改名称/参数 schema 必须同步：
  * - RestRouter 的路由映射（若路由依赖参数名）
  * - docs/34-Agent接口使用说明.md
@@ -549,6 +550,38 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['jobId']),
         annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
+    },
+    {
+        name: 'playback_cancel_pending',
+        description:
+            'Cancel renderer write commands that are queued but not yet started (the command currently executing is not ' +
+            'aborted). Returns {cancelledCount, cancelled}: count plus a lightweight summary per cancelled command; ' +
+            'returns 0 and [] when nothing is pending. Supports clientRequestId idempotency.',
+        inputSchema: WRITE_NO_ARGS,
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
+    },
+    {
+        name: 'playback_wait_for_change',
+        description:
+            'Long-poll for playback state changes. Waits until the monotonic state revision is greater than ' +
+            'sinceRevision or timeoutMs elapses (default 10000, max 25000; 0 checks the current revision immediately). ' +
+            'Returns {changed:true, revision, state} as soon as the track, play/pause state, queue or mode changes ' +
+            '(position ticks are ignored), or {changed:false, revision, state} on timeout. state has the same ' +
+            'lightweight shape as playback_get_state (without queue). Read-only; not cached by clientRequestId.',
+        inputSchema: objectSchema({
+            sinceRevision: {
+                type: 'integer',
+                minimum: 0,
+                description: 'Return changed:true immediately when the current revision is greater than this value.'
+            },
+            timeoutMs: {
+                type: 'integer',
+                minimum: 0,
+                maximum: 25000,
+                description: 'Wait timeout in milliseconds (0..25000, default 10000). 0 returns the current revision immediately.'
+            }
+        }, ['sinceRevision']),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
     }
 ] as const;
 

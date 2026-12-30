@@ -14,6 +14,7 @@ import {PlaybackPositionUpdateCoordinator} from '@/features/playback/service/Pla
 import {PlaybackRuntimeState} from '@/features/playback/service/PlaybackRuntimeState';
 import {PlaybackStateSynchronizer} from '@/features/playback/service/PlaybackStateSynchronizer';
 import {RadioPlanner} from '@/features/radio/RadioPlanner';
+import {RadioReorderControl} from '@/features/radio/radioReorderControl';
 import {bindRadioExploreSlider, subscribeRadioExplore} from '@/features/radio/radioExploreStore';
 import {bindAnalysisButton} from '@/features/radio/AnalysisButtonController';
 import {bindCoverContextMenu} from '@/features/radio/CoverContextMenuBinder';
@@ -63,10 +64,17 @@ export interface RadioReorderOutcome {
     leftoverCount: number;
 }
 
-/** waitForRadioReorder 的返回：completed=false 表示等待超时（重排本身仍在后台继续） */
+/**
+ * waitForRadioReorder 的返回：completed=false 表示等待未正常落定：
+ * - 默认是超时（重排本身仍在后台继续，但稍后会被代次/模式/种子校验拦截）；
+ * - aborted=true 表示调用方用 AbortSignal 主动结束等待；
+ * - cancelled=true 表示等待期间重排被 invalidateRadioReorders() 作废。
+ */
 export interface RadioReorderWaitResult {
     completed: boolean;
     outcome: RadioReorderOutcome | null;
+    aborted?: boolean;
+    cancelled?: boolean;
 }
 
 export class MusicBoxAPI extends EventEmitter {
@@ -85,17 +93,19 @@ export class MusicBoxAPI extends EventEmitter {
     _trackSwitchLock: boolean;
     _lyricsRequestLock: Set<string>;
     radioPlanner: RadioPlanner;
-    private radioQueueBuilding = false;
     private radioApplying = false;
+    /** 正在构建（可能已被新代次取代）的电台重排数量 */
+    private activeRadioBuilds = 0;
+    /** 正在把电台结果写入队列的 setPlaylist promise（新代次应用前需等它收尾） */
+    private radioApplyInProgress: Promise<void> | null = null;
     private radioContinuationPending = false;
     /** trackChanged 去重：引擎回调 + API 主动 emit 会对同一次切歌各发一次 */
     private lastTrackChangedKey: string | null = null;
     private lastTrackChangedAt = 0;
     private radioExploreTimer: ReturnType<typeof setTimeout> | null = null;
     private radioReorderTimer: ReturnType<typeof setTimeout> | null = null;
-    private radioReorderInFlight: Promise<void> | null = null;
-    private radioReorderRevision = 0;
-    private lastRadioReorderOutcome: RadioReorderOutcome | null = null;
+    /** 电台重排代次控制（A5）：新的重排使旧代次失效，等待可超时/中止/被作废 */
+    private readonly radioControl = new RadioReorderControl<RadioReorderOutcome>();
     /** 仅对下一次电台重排生效的探索度（请求级，不读写全局 radio-explore 设置） */
     private nextRadioExploreOverride: number | null = null;
 
@@ -1223,24 +1233,18 @@ export class MusicBoxAPI extends EventEmitter {
             : null;
     }
 
-    /** 记录 in-flight Promise，供 waitForRadioReorder 与 Agent 桥接等待落定 */
+    /**
+     * 开启新一代电台重排（A5）：每次调用都会 revision+1、epoch+1，不再复用旧 in-flight。
+     * 旧代次即使仍在后台计算，也会因 `isCurrent(epoch)` 失败而不会应用结果。
+     */
     private startRadioReorder(seedPathOverride?: string, exploreOverride?: number | null): Promise<void> {
-        if (this.radioReorderInFlight) return this.radioReorderInFlight;
-        this.radioReorderRevision += 1;
-        const task = this.performRadioReorder(seedPathOverride, exploreOverride)
-            .then((outcome) => {
-                this.lastRadioReorderOutcome = outcome;
-            })
-            .finally(() => {
-                if (this.radioReorderInFlight === task) {
-                    this.radioReorderInFlight = null;
-                }
-            });
-        this.radioReorderInFlight = task;
-        return task;
+        return this.radioControl
+            .start((epoch) => this.performRadioReorder(epoch, seedPathOverride, exploreOverride))
+            .then(() => undefined);
     }
 
     private async performRadioReorder(
+        epoch: number,
         seedPathOverride?: string,
         exploreOverride?: number | null
     ): Promise<RadioReorderOutcome> {
@@ -1254,8 +1258,16 @@ export class MusicBoxAPI extends EventEmitter {
             .filter((path) => path.length > 0)
             .length;
 
-        if (this.radioQueueBuilding) {
-            return {started: false, applied: false, reason: 'busy', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
+        const staleOutcome = (): RadioReorderOutcome => ({
+            started: true,
+            applied: false,
+            reason: 'stale',
+            poolCount: queuePathCount,
+            chainCount: 0,
+            leftoverCount: 0
+        });
+        if (!this.radioControl.isCurrent(epoch)) {
+            return {...staleOutcome(), started: false};
         }
         if (this.playMode !== 'radio') {
             return {started: false, applied: false, reason: 'not-radio', poolCount: queuePathCount, chainCount: 0, leftoverCount: 0};
@@ -1284,7 +1296,7 @@ export class MusicBoxAPI extends EventEmitter {
             chainCount: 0,
             leftoverCount: 0
         };
-        this.radioQueueBuilding = true;
+        this.activeRadioBuilds += 1;
         const startedAt = Date.now();
         try {
             const picks = await this.radioPlanner.buildPlaylist(
@@ -1293,6 +1305,9 @@ export class MusicBoxAPI extends EventEmitter {
                 queuePaths,
                 effectiveExploreOverride ?? undefined
             );
+            if (!this.radioControl.isCurrent(epoch)) {
+                return staleOutcome();
+            }
             if (this.playMode !== 'radio') {
                 return {...baseOutcome, reason: 'not-radio'};
             }
@@ -1313,6 +1328,9 @@ export class MusicBoxAPI extends EventEmitter {
             }
 
             const mapped = await this.mapPicksToTracks(picks);
+            if (!this.radioControl.isCurrent(epoch)) {
+                return staleOutcome();
+            }
             if (mapped.length === 0) {
                 return {...baseOutcome, reason: 'empty-mapped'};
             }
@@ -1328,8 +1346,14 @@ export class MusicBoxAPI extends EventEmitter {
             );
             const tracks = [...mapped, ...leftovers];
 
-            // mapPicksToTracks 也是异步的：写入队列前再确认一次模式与种子仍然有效，
-            // 避免等待期间切模式/切歌后把过期链路覆盖到当前队列上
+            // 上一次 setPlaylist 应用尚未完成时先等它收尾，保证最终队列属于最新代次
+            while (this.radioApplyInProgress) {
+                await this.radioApplyInProgress;
+            }
+            // 写入队列前再确认一次代次/模式/种子仍然有效，避免过期链路覆盖当前队列
+            if (!this.radioControl.isCurrent(epoch)) {
+                return staleOutcome();
+            }
             if (this.playMode !== 'radio') {
                 return {...baseOutcome, reason: 'not-radio'};
             }
@@ -1340,7 +1364,21 @@ export class MusicBoxAPI extends EventEmitter {
 
             // 链首就是当前曲目，索引设为 0 不会打断正在播放的音频（引擎只更新队列）
             this.radioApplying = true;
-            const applied = await this.setPlaylist(tracks, 0);
+            let releaseApply: () => void = () => undefined;
+            const applyPromise = new Promise<void>((resolve) => {
+                releaseApply = resolve;
+            });
+            this.radioApplyInProgress = applyPromise;
+            let applied = false;
+            try {
+                applied = await this.setPlaylist(tracks, 0);
+            } finally {
+                releaseApply();
+                if (this.radioApplyInProgress === applyPromise) {
+                    this.radioApplyInProgress = null;
+                }
+                this.radioApplying = false;
+            }
             if (!applied) {
                 return {
                     ...baseOutcome,
@@ -1366,22 +1404,21 @@ export class MusicBoxAPI extends EventEmitter {
             console.warn('⚠️ 相似电台重排失败:', error);
             return {...baseOutcome, reason: 'failed'};
         } finally {
-            this.radioApplying = false;
-            this.radioQueueBuilding = false;
+            this.activeRadioBuilds = Math.max(0, this.activeRadioBuilds - 1);
         }
     }
 
-    /** 最近一次电台重排（含未启动原因）；从未触发过时为 null */
+    /** 最近一次电台重排（含未启动原因）；从未触发或最近一次被 invalidate 时为 null */
     getLastRadioReorderOutcome(): RadioReorderOutcome | null {
-        return this.lastRadioReorderOutcome;
+        return this.radioControl.getLastOutcome();
     }
 
     getRadioReorderRevision(): number {
-        return this.radioReorderRevision;
+        return this.radioControl.getRevision();
     }
 
     isRadioReorderInFlight(): boolean {
-        return this.radioReorderInFlight !== null;
+        return this.radioControl.isInFlight();
     }
 
     /**
@@ -1400,38 +1437,31 @@ export class MusicBoxAPI extends EventEmitter {
     }
 
     /**
+     * 使所有在途/已排期的电台重排立即失效（A5）：暂停、新的播放意图、队列变更等调用。
+     * - 当前代次作废：在途任务即使稍后算完也不会再 setPlaylist 覆盖队列；
+     * - 清除防抖定时器与一次性 explore 覆盖，避免旧意图延后生效；
+     * - 唤醒 waitForRadioReorder 的等待者（返回 cancelled）。
+     */
+    invalidateRadioReorders(): void {
+        this.cancelScheduledRadioReorders();
+        this.nextRadioExploreOverride = null;
+        this.radioControl.invalidate();
+    }
+
+    /**
      * 等待当前进行中的电台重排结束（不取消重排本身）。
      * - 有进行中的重排：等它完成；超过 timeoutMs 返回 {completed:false, outcome:null}。
+     * - 等待期间被 AbortSignal 中止 → {completed:false, outcome:null, aborted:true}；
+     *   等待期间被 invalidateRadioReorders 作废 → {completed:false, outcome:null, cancelled:true}。
      * - 没有进行中的重排：传入 sinceRevision 且 revision 未变化 → {completed:true, outcome:null}
      *   （说明期间没有新的重排被触发）；否则返回最近一次重排结果。
      */
-    async waitForRadioReorder(timeoutMs = 10000, sinceRevision?: number): Promise<RadioReorderWaitResult> {
-        const inFlight = this.radioReorderInFlight;
-        if (!inFlight) {
-            if (typeof sinceRevision === 'number' && sinceRevision === this.radioReorderRevision) {
-                return {completed: true, outcome: null};
-            }
-            return {completed: true, outcome: this.lastRadioReorderOutcome};
-        }
-
-        const waitMs = Number.isFinite(timeoutMs) ? Math.max(0, Math.floor(timeoutMs)) : 10000;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-            const timedOut = await Promise.race([
-                inFlight.then(() => false),
-                new Promise<boolean>((resolve) => {
-                    timer = setTimeout(() => resolve(true), waitMs);
-                })
-            ]);
-            if (timedOut) {
-                return {completed: false, outcome: null};
-            }
-            return {completed: true, outcome: this.lastRadioReorderOutcome};
-        } finally {
-            if (timer !== null) {
-                clearTimeout(timer);
-            }
-        }
+    async waitForRadioReorder(
+        timeoutMs = 10000,
+        sinceRevision?: number,
+        signal?: AbortSignal
+    ): Promise<RadioReorderWaitResult> {
+        return this.radioControl.waitForCompletion(timeoutMs, sinceRevision, signal);
     }
 
     /**
@@ -1439,22 +1469,27 @@ export class MusicBoxAPI extends EventEmitter {
      * 形成「无限电台」：既不打断播放，也不会循环回开头重听同一批歌。
      */
     async appendRadioContinuation(): Promise<void> {
-        if (this.radioQueueBuilding || this.radioContinuationPending) return;
+        if (this.activeRadioBuilds > 0 || this.radioContinuationPending) return;
         if (this.playMode !== 'radio') return;
         const last = this.playlist[this.playlist.length - 1];
         if (!last?.filePath) return;
         const seedPath = String(last.filePath);
+        const epoch = this.radioControl.getEpoch();
 
         this.radioContinuationPending = true;
         try {
             const picks = await this.radioPlanner.buildPlaylist(seedPath);
-            // 期间可能切歌/切模式/队列被替换：只有队尾仍是同一首时才续接
+            // 期间可能切歌/切模式/队列被替换/被 invalidate：只有代次与队尾仍有效时才续接
+            if (!this.radioControl.isCurrent(epoch)) return;
             if (this.playMode !== 'radio') return;
             if (String(this.playlist[this.playlist.length - 1]?.filePath ?? '') !== seedPath) return;
             if (picks.length === 0) return;
 
             // 链首就是队尾那首，去掉后接到末尾，避免同一首连播两次
             const extra = await this.mapPicksToTracks(picks.slice(1));
+            if (!this.radioControl.isCurrent(epoch)) return;
+            if (this.playMode !== 'radio') return;
+            if (String(this.playlist[this.playlist.length - 1]?.filePath ?? '') !== seedPath) return;
             if (extra.length === 0) return;
 
             const merged = [...this.playlist, ...extra];

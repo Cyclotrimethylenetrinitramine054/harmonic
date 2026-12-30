@@ -2,7 +2,7 @@
 
 /**
  * P0 核心契约测试（吸收 temp/p0-lead/test-core.cjs 的 83 断言 + W-B 的 auth-scope 断言，并补充边界）：
- * - ToolRegistry：26 工具、scope 列表/调用裁决（control 23 / admin 26）、admin-only 集合、写工具 schema；
+ * - ToolRegistry：28 工具、scope 列表/调用裁决（control 25 / admin 28）、admin-only 集合、写工具 schema（含 P1 新工具）；
  * - 幂等：同 (scope, tool, clientRequestId) 同参数重放/并发只执行一次、冲突、只读不缓存、TTL、错误重放；
  * - observer / beforeCall 钩子与异常隔离；
  * - AgentAuditLogger：脱敏、摘要、readRecent、损坏行、轮转、默认/夹取 limit；
@@ -103,12 +103,12 @@ function bearer(token, port = 39821) {
 (async () => {
     // =====================================================================
     await section('ToolRegistry scope & list', async () => {
-        eq(TOOL_DEFINITIONS.length, 26, 'tool count');
+        eq(TOOL_DEFINITIONS.length, 28, 'tool count');
         const registry = new ToolRegistry();
-        eq(registry.list().length, 26, 'list all 26');
-        eq(registry.list('admin').length, 26, 'admin sees 26');
+        eq(registry.list().length, 28, 'list all 28');
+        eq(registry.list('admin').length, 28, 'admin sees 28');
         const controlTools = registry.list('control');
-        eq(controlTools.length, 23, 'control sees 23');
+        eq(controlTools.length, 25, 'control sees 25');
         for (const adminOnly of ADMIN_ONLY) {
             ok(!controlTools.some(t => t.name === adminOnly), 'control list excludes ' + adminOnly);
         }
@@ -117,6 +117,8 @@ function bearer(token, port = 39821) {
         ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_get_operation' && t.requiredScope === 'control'), 'op tool control');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'job_status' && t.requiredScope === 'control'), 'job_status control');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'job_cancel' && t.requiredScope === 'control'), 'job_cancel control');
+        ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_cancel_pending' && t.requiredScope === 'control'), 'cancel pending tool control');
+        ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_wait_for_change' && t.requiredScope === 'control'), 'wait for change tool control');
         ok(registry.list().every(t => t.requiredScope === 'control' || t.requiredScope === 'admin'), 'internal list exposes requiredScope');
         eq(TOOL_DEFINITIONS.filter(t => t.requiredScope === 'admin').map(t => t.name).sort(), [...ADMIN_ONLY].sort(), 'admin-only definitions');
         eq(controlTools.map(t => t.name), TOOL_DEFINITIONS.filter(t => t.requiredScope === 'control').map(t => t.name), 'control list order');
@@ -143,6 +145,23 @@ function bearer(token, port = 39821) {
         eq(defMap.get('job_cancel').annotations.readOnlyHint, false, 'job_cancel write');
         eq(defMap.get('job_status').inputSchema.required, ['jobId'], 'job_status requires jobId');
         eq(defMap.get('job_cancel').inputSchema.required, ['jobId'], 'job_cancel requires jobId');
+        // P1：playback_cancel_pending 为写工具（control，支持 clientRequestId）；playback_wait_for_change 为只读
+        const cancelDef = defMap.get('playback_cancel_pending');
+        eq(cancelDef.annotations.readOnlyHint, false, 'cancel_pending is a write tool');
+        eq(cancelDef.annotations.idempotentHint, true, 'cancel_pending idempotentHint');
+        eq(cancelDef.inputSchema.required, undefined, 'cancel_pending takes no required args');
+        eq(cancelDef.inputSchema.properties.clientRequestId.type, 'string', 'cancel_pending exposes clientRequestId');
+        eq(cancelDef.inputSchema.additionalProperties, false, 'cancel_pending rejects extra args');
+        const waitDef = defMap.get('playback_wait_for_change');
+        eq(waitDef.annotations.readOnlyHint, true, 'wait_for_change is read-only');
+        eq(waitDef.inputSchema.required, ['sinceRevision'], 'wait requires sinceRevision');
+        eq(waitDef.inputSchema.properties.sinceRevision.type, 'integer', 'sinceRevision integer');
+        eq(waitDef.inputSchema.properties.sinceRevision.minimum, 0, 'sinceRevision min 0');
+        eq(waitDef.inputSchema.properties.timeoutMs.type, 'integer', 'timeoutMs integer');
+        eq(waitDef.inputSchema.properties.timeoutMs.minimum, 0, 'timeoutMs min 0');
+        eq(waitDef.inputSchema.properties.timeoutMs.maximum, 25000, 'timeoutMs max 25000');
+        eq(Object.prototype.hasOwnProperty.call(waitDef.inputSchema.properties, 'clientRequestId'), false,
+            'wait_for_change read tool has no clientRequestId');
         for (const def of TOOL_DEFINITIONS) {
             const props = def.inputSchema.properties ?? {};
             if (def.annotations.readOnlyHint === true) {
@@ -261,6 +280,35 @@ function bearer(token, port = 39821) {
         eq(sysCalls, 2, 'read-only not cached');
         await reg2.call('system_info', {clientRequestId: 'same'}, {scope: 'control'});
         eq(sysCalls, 3, 'read-only same key executes every time');
+
+        // P1：playback_wait_for_change 是只读工具，带 clientRequestId 也只忽略、不缓存
+        let waitCalls = 0;
+        reg2.register('playback_wait_for_change', (args) => {
+            waitCalls++;
+            return {changed: true, revision: 2, state: {revision: 2}, echo: args};
+        });
+        const w1 = await reg2.call('playback_wait_for_change', {sinceRevision: 0, clientRequestId: 'wait-same'}, {scope: 'control'});
+        const w2 = await reg2.call('playback_wait_for_change', {sinceRevision: 0, clientRequestId: 'wait-same'}, {scope: 'control'});
+        eq(w1.ok, true, 'wait first ok');
+        eq(w2.ok, true, 'wait second ok');
+        eq(waitCalls, 2, 'wait_for_change never cached / never swallowed by idempotency');
+        eq(w1.data.echo, {sinceRevision: 0}, 'wait handler does not see clientRequestId');
+
+        // P1：playback_cancel_pending 是写工具，同键同参只执行一次并返回首次结果
+        let cancelCalls = 0;
+        reg2.register('playback_cancel_pending', () => {
+            cancelCalls++;
+            return {cancelledCount: cancelCalls, cancelled: [{method: 'playback.pause'}]};
+        });
+        const c1 = await reg2.call('playback_cancel_pending', {clientRequestId: 'cancel-1'}, {scope: 'control'});
+        const c2 = await reg2.call('playback_cancel_pending', {clientRequestId: 'cancel-1'}, {scope: 'control'});
+        eq(c1.ok, true, 'cancel first ok');
+        eq(c2.ok, true, 'cancel replay ok');
+        eq(cancelCalls, 1, 'cancel_pending idempotent replay executes once');
+        eq(c1.data, c2.data, 'cancel_pending replay returns first result');
+        const c3 = await reg2.call('playback_cancel_pending', {}, {scope: 'control'});
+        eq(c3.ok, true, 'cancel without key executes again');
+        eq(cancelCalls, 2, 'cancel without key increments');
 
         // 跨 scope 隔离 + admin 裁决
         let folderCalls = 0;

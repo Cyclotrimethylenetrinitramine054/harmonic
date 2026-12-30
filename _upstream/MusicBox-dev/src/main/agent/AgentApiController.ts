@@ -62,6 +62,11 @@ const AUDIT_MAX_LIMIT = 100;
 const BEFORE_STATE_TIMEOUT_MS = 800;
 const BRIDGE_READY_TIMEOUT_MS = 3000;
 const PLAYLIST_PLAY_TIMEOUT_MS = 25000;
+/** playback_wait_for_change 默认/最大等待（与渲染端 playbackRevision.ts 保持一致） */
+const WAIT_FOR_CHANGE_DEFAULT_TIMEOUT_MS = 10000;
+const WAIT_FOR_CHANGE_MAX_TIMEOUT_MS = 25000;
+/** 等待类桥请求的额外超时余量：确保主进程比渲染端晚超时，能收到结构化结果/错误 */
+const WAIT_BRIDGE_TIMEOUT_MARGIN_MS = 5000;
 
 export interface AgentApiControllerOptions {
     userDataDir: string;
@@ -324,6 +329,8 @@ export class AgentApiController extends BaseController {
         this.registry.register('playback_jump_to', (args) => this.callBridge('playback.jumpTo', {target: args.target}));
         this.registry.register('playback_remove_from_queue', (args) => this.callBridge('playback.removeFromQueue', {target: args.target}));
         this.registry.register('playback_get_operation', (args) => this.callBridge('playback.getOperation', {operationId: args.operationId}));
+        this.registry.register('playback_cancel_pending', () => this.callBridge('playback.cancelPending', {}));
+        this.registry.register('playback_wait_for_change', (args) => this.toolWaitForChange(args));
     }
 
     private async callBridge(
@@ -402,6 +409,35 @@ export class AgentApiController extends BaseController {
             throw new ToolError('TRACK_NOT_FOUND', 'No tracks were resolved', {unresolved: refs});
         }
         return this.callBridge('playback.insertNext', {tracks: resolved.tracks});
+    }
+
+    /** A6：渲染端长轮询 revision 变化；桥超时始终比 wait 的 timeoutMs 多 5s */
+    private toolWaitForChange(args: Record<string, unknown>): Promise<unknown> {
+        const sinceRevision = args.sinceRevision;
+        if (typeof sinceRevision !== 'number' || !Number.isInteger(sinceRevision) || sinceRevision < 0) {
+            throw new ToolError('INVALID_ARGUMENT', 'sinceRevision must be an integer >= 0', {parameter: 'sinceRevision'});
+        }
+        let timeoutMs = WAIT_FOR_CHANGE_DEFAULT_TIMEOUT_MS;
+        if (args.timeoutMs !== undefined) {
+            if (
+                typeof args.timeoutMs !== 'number'
+                || !Number.isInteger(args.timeoutMs)
+                || args.timeoutMs < 0
+                || args.timeoutMs > WAIT_FOR_CHANGE_MAX_TIMEOUT_MS
+            ) {
+                throw new ToolError(
+                    'INVALID_ARGUMENT',
+                    `timeoutMs must be an integer between 0 and ${WAIT_FOR_CHANGE_MAX_TIMEOUT_MS}`,
+                    {parameter: 'timeoutMs'}
+                );
+            }
+            timeoutMs = args.timeoutMs;
+        }
+        return this.callBridge(
+            'playback.waitForChange',
+            {sinceRevision, timeoutMs},
+            {timeoutMs: timeoutMs + WAIT_BRIDGE_TIMEOUT_MARGIN_MS}
+        );
     }
 
     private async toolPlaylistPlay(args: Record<string, unknown>): Promise<unknown> {
