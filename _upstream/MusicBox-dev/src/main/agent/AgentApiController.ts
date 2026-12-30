@@ -19,6 +19,7 @@ import {AgentDiscovery} from './AgentDiscovery';
 import {AgentLibraryService} from './AgentLibraryService';
 import {AGENT_API_DEFAULT_PORT, AgentSettingsStore} from './AgentSettingsStore';
 import {ToolError, ToolRegistry, type ToolCallBeforeInfo} from './ToolRegistry';
+import {isContentId, normalizeContentId} from '../services/library/contentId';
 import type {
     AgentApiSettingsRecord,
     AgentApiSettingsView,
@@ -317,9 +318,32 @@ export class AgentApiController extends BaseController {
         this.registry.register('playback_set_mode', (args) => this.callBridge('playback.setMode', {mode: args.mode}));
         this.registry.register('playback_play_track', (args) => this.toolPlayTrack(args));
         this.registry.register('playback_insert_next', (args) => this.toolInsertNext(args));
-        this.registry.register('playback_jump_to', (args) => this.callBridge('playback.jumpTo', {target: args.target}));
-        this.registry.register('playback_remove_from_queue', (args) => this.callBridge('playback.removeFromQueue', {target: args.target}));
+        this.registry.register('playback_jump_to', (args) => this.toolQueueTarget(args, 'playback.jumpTo'));
+        this.registry.register('playback_remove_from_queue', (args) => this.toolQueueTarget(args, 'playback.removeFromQueue'));
         this.registry.register('playback_get_operation', (args) => this.callBridge('playback.getOperation', {operationId: args.operationId}));
+    }
+
+    /**
+     * jump/remove 的 target：下标原样传；曲目引用中 contentId 先由主进程解析为曲库当前曲目的 filePath
+     * 再交给渲染端按队列匹配（队列项可能没有 contentId）；fileId/filePath 原样传递，保持既有队列匹配语义。
+     * 曲库解析失败时保留原 target，由渲染端按既有规则返回 TRACK_NOT_FOUND。
+     */
+    private async toolQueueTarget(
+        args: Record<string, unknown>,
+        method: 'playback.jumpTo' | 'playback.removeFromQueue'
+    ): Promise<unknown> {
+        let target = args.target;
+        if (typeof target === 'string' && isContentId(target)) {
+            try {
+                const resolved = await this.libraryService.resolveTrackReference(target);
+                if (resolved && typeof resolved.filePath === 'string' && resolved.filePath) {
+                    target = resolved.filePath;
+                }
+            } catch {
+                // 曲库暂不可用：保留 contentId 原样传递
+            }
+        }
+        return this.callBridge(method, {target});
     }
 
     private async callBridge(
@@ -520,14 +544,31 @@ export class AgentApiController extends BaseController {
                     startIndex = byId;
                 } else {
                     const normalized = normalizePath(reference);
-                    const byPath = tracks.findIndex(track =>
+                    let matchedIndex = tracks.findIndex(track =>
                         typeof track.filePath === 'string' && normalizePath(track.filePath) === normalized);
-                    if (byPath < 0) {
+                    const contentRef = normalizeContentId(reference);
+                    if (matchedIndex < 0 && contentRef) {
+                        matchedIndex = tracks.findIndex(track =>
+                            normalizeContentId(track.contentId) === contentRef);
+                        if (matchedIndex < 0) {
+                            // contentId 可能尚未附着在解析后的队列条目上：回曲库解析成 fileId/filePath 再匹配
+                            const resolved = await this.libraryService.resolveTrackReference(reference);
+                            if (resolved) {
+                                const resolvedFileId = String(resolved.fileId ?? '');
+                                const resolvedPath = normalizePath(String(resolved.filePath ?? ''));
+                                matchedIndex = tracks.findIndex(track =>
+                                    (!!resolvedFileId && track.fileId === resolvedFileId)
+                                    || normalizePath(String(track.filePath ?? '')) === resolvedPath
+                                    || normalizeContentId(track.contentId) === contentRef);
+                            }
+                        }
+                    }
+                    if (matchedIndex < 0) {
                         throw new ToolError('TRACK_NOT_FOUND', 'Start track was not found in the resolved queue', {
                             unresolved: [reference]
                         });
                     }
-                    startIndex = byPath;
+                    startIndex = matchedIndex;
                 }
             } else {
                 throw new ToolError('INVALID_ARGUMENT', 'start must be an index number or a track reference string');

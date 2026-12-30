@@ -141,7 +141,7 @@ const WRITE_NO_ARGS: JsonSchema = {
 };
 
 const PLAYBACK_TRACK_REF_DESC =
-    'Curve reference: fileId (preferred stable id) or filePath (exact or normalized: backslashes + case-insensitive).';
+    'Track reference: fileId, contentId (stable content hash sha256:<hex>) or filePath (exact or normalized: backslashes + case-insensitive).';
 
 function objectSchema(
     properties: Record<string, JsonSchema>,
@@ -156,7 +156,7 @@ function objectSchema(
 }
 
 /**
- * 全部对外工具定义（24 个；依赖关系：24 = 19 + 5 个 P0 新增工具）。
+ * 全部对外工具定义（25 个；25 = 19 + 5 个 P0 新增工具 + 1 个 P1 library_similar_tracks）。
  * 修改名称/参数 schema 必须同步：
  * - RestRouter 的路由映射（若路由依赖参数名）
  * - docs/34-Agent接口使用说明.md
@@ -184,6 +184,7 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
         description:
             'Search tracks in the local library by style, mood, BPM range, key, valence/arousal range and text, ' +
             'with pagination and sorting. Tags reflect manual label overrides. Tracks without analysis have tags=null. ' +
+            'contentId is the stable content hash (sha256:<hex>) or null when not yet computed (search never hashes files). ' +
             'When any tag filter is provided, unanalyzed tracks are excluded unless analyzed:false is requested. Read-only.',
         inputSchema: objectSchema({
             text: {
@@ -215,6 +216,43 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             limit: {type: 'integer', minimum: 1, maximum: 200, description: 'Page size (default 50, max 200).'},
             offset: {type: 'integer', minimum: 0, maximum: 1000000000}
         }),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_similar_tracks',
+        description:
+            'Recommend tracks similar to a seed track from the local library using the same scoring as radio mode. ' +
+            'seed accepts a track reference (fileId, contentId sha256:<hex>, or filePath). Returns up to k candidates ' +
+            '(default 10, 1..50), excluding the seed; only tracks currently in the library are returned and tags reflect ' +
+            'manual label overrides. pool optionally restricts candidates to the given track references (unanalyzed pool ' +
+            'tracks are ignored; unresolvable references fail with TRACK_NOT_FOUND). explain=true adds the weighted score ' +
+            'breakdown (emb/style/mood/bpm/key contributions whose sum is score). If the seed is not analyzed or radio ' +
+            'data is unavailable, returns an empty results array with reason and hint (not an error). Read-only.',
+        inputSchema: objectSchema({
+            seed: {
+                type: 'string',
+                minLength: 1,
+                description: 'Seed track reference: fileId, contentId (sha256:<hex>) or filePath.'
+            },
+            k: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 50,
+                description: 'Maximum number of recommendations (default 10, max 50).'
+            },
+            pool: {
+                type: 'array',
+                items: {type: 'string', minLength: 1},
+                minItems: 1,
+                description:
+                    'Optional candidate pool of track references (fileId, contentId or filePath). ' +
+                    'If omitted, all library tracks are candidates.'
+            },
+            explain: {
+                type: 'boolean',
+                description: 'Include per-component score breakdown (emb/style/mood/bpm/key) in each result (default false).'
+            }
+        }, ['seed']),
         annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
     },
     {
@@ -280,7 +318,7 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
     {
         name: 'playlist_play',
         description:
-            'Play a playlist (existing app playlist by name/id, or explicit track references such as fileId/filePath). ' +
+            'Play a playlist (existing app playlist by name/id, or explicit track references: fileId, contentId or filePath). ' +
             'Exactly one of playlist/tracks is required. queueMode controls how the queue is changed: ' +
             'replace (default) replaces the queue and starts playback immediately using mode/start; ' +
             'append appends tracks to the end of the queue without interrupting playback; ' +
@@ -310,7 +348,7 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             },
             mode: {type: 'string', enum: [...PLAY_MODES], description: 'Playback mode (default sequence = sequential loop).'},
             start: {
-                description: 'Start position: 0-based index (number) or a track reference string. Default 0.',
+                description: 'Start position: 0-based index (number) or a track reference string (fileId, contentId or filePath). Default 0.',
                 anyOf: [
                     {type: 'integer', minimum: 0},
                     {type: 'string', minLength: 1}
@@ -412,12 +450,12 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
     {
         name: 'playback_play_track',
         description:
-            'Play one specific library track (track reference: fileId or filePath). queueMode=insertNext (default): ' +
+            'Play one specific library track (track reference: fileId, contentId or filePath). queueMode=insertNext (default): ' +
             'if the track is already in the current queue, jump to it and play without changing the queue; otherwise insert ' +
             'it right after the current track and play it, preserving the rest of the queue. queueMode=replace: replace the ' +
             'queue with this single track and play it. In radio mode the existing radio reorder behavior still applies asynchronously.',
         inputSchema: objectSchema({
-            track: {type: 'string', minLength: 1, description: 'Track reference: fileId or filePath.'},
+            track: {type: 'string', minLength: 1, description: 'Track reference: fileId, contentId or filePath.'},
             queueMode: {
                 type: 'string',
                 enum: ['insertNext', 'replace'],
@@ -434,13 +472,13 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             'playback state or the rest of the queue order. Provide exactly one of track (single reference) or tracks ' +
             '(list of references). Does not start playback; in an empty queue the tracks become the queue with no current track.',
         inputSchema: objectSchema({
-            track: {type: 'string', minLength: 1, description: 'A single track reference (fileId or filePath).'},
+            track: {type: 'string', minLength: 1, description: 'A single track reference (fileId, contentId or filePath).'},
             tracks: {
                 type: 'array',
                 items: {type: 'string', minLength: 1},
                 minItems: 1,
                 maxItems: 200,
-                description: 'Multiple track references, in order.'
+                description: 'Multiple track references (fileId, contentId or filePath), in order.'
             },
             clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }),
@@ -450,10 +488,10 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
         name: 'playback_jump_to',
         description:
             'Jump to a track already in the current queue and start playing it without changing queue order. ' +
-            'target is a 0-based queue index (integer) or a track reference (fileId/filePath) present in the queue.',
+            'target is a 0-based queue index (integer) or a track reference (fileId/contentId/filePath) present in the queue.',
         inputSchema: objectSchema({
             target: {
-                description: '0-based queue index (integer) or a track reference string (fileId or filePath).',
+                description: '0-based queue index (integer) or a track reference string (fileId, contentId or filePath).',
                 anyOf: [
                     {type: 'integer', minimum: 0},
                     {type: 'string', minLength: 1}
@@ -466,13 +504,13 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
     {
         name: 'playback_remove_from_queue',
         description:
-            'Remove one track from the current queue by 0-based index (integer) or track reference (fileId/filePath). ' +
+            'Remove one track from the current queue by 0-based index (integer) or track reference (fileId/contentId/filePath). ' +
             'Removing a non-current track only adjusts the queue and currentIndex. Removing the current track stops it; ' +
             'if other tracks remain, the next track (or the new last track if it was last) becomes current and is loaded, ' +
             'and if playback was active it starts playing. If the queue becomes empty, playback stops and current is cleared.',
         inputSchema: objectSchema({
             target: {
-                description: '0-based queue index (integer) or a track reference string (fileId or filePath).',
+                description: '0-based queue index (integer) or a track reference string (fileId, contentId or filePath).',
                 anyOf: [
                     {type: 'integer', minimum: 0},
                     {type: 'string', minLength: 1}

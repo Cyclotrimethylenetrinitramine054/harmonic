@@ -313,13 +313,13 @@ async function mcpToolNames(port, token) {
     let rotatedAdminToken = null;
 
     try {
-        await test('controller: register() exposes 4 IPC handlers and registers all 24 tools', () => {
+        await test('controller: register() exposes 4 IPC handlers and registers all 25 tools', () => {
             for (const channel of ['agentApi:getSettings', 'agentApi:updateSettings', 'agentApi:rotateToken', 'agentApi:getAudit']) {
                 assert.ok(ipcHandlers.has(channel), channel);
             }
             assert.ok(fakeApp.listenerCount('browser-window-created') >= 1, 'bridge window hook registered');
-            assert.strictEqual(registry.list().length, 24);
-            assert.strictEqual(registry.list('control').length, 21);
+            assert.strictEqual(registry.list().length, 25);
+            assert.strictEqual(registry.list('control').length, 22);
             for (const definition of TOOL_DEFINITIONS) {
                 assert.ok(registry.has(definition.name), `tool ${definition.name} must be registered`);
             }
@@ -354,12 +354,12 @@ async function mcpToolNames(port, token) {
             assert.ok(!/token/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain token');
         });
 
-        await test('controller: live HTTP scope — control sees 21 tools, admin 24; control admin-only REST is 403', async () => {
+        await test('controller: live HTTP scope — control sees 22 tools, admin 25; control admin-only REST is 403', async () => {
             const controlTools = await mcpToolNames(actualPort, CONTROL);
-            assert.strictEqual(controlTools.length, 21);
+            assert.strictEqual(controlTools.length, 22);
             for (const adminTool of ADMIN_ONLY) assert.ok(!controlTools.includes(adminTool));
             const adminTools = await mcpToolNames(actualPort, ADMIN);
-            assert.strictEqual(adminTools.length, 24);
+            assert.strictEqual(adminTools.length, 25);
 
             const denied = await request(actualPort, 'POST', '/api/v1/analysis/run', {token: CONTROL, body: {}});
             assert.strictEqual(denied.status, 403, denied.text);
@@ -591,6 +591,40 @@ async function mcpToolNames(port, token) {
             assert.strictEqual(countRequests('playback.getState'), 0, 'read-only tool must not trigger beforeCall');
         });
 
+        await test('playback_jump_to / remove_from_queue / playlist_play start accept contentId (resolved to library filePath)', async () => {
+            const CONTENT_REF = `sha256:${'0123456789abcdef'.repeat(4)}`;
+            const UNKNOWN_REF = `sha256:${'fedcba9876543210'.repeat(4)}`;
+            const originalResolveTrack = libraryService.resolveTrackReference.bind(libraryService);
+            let resolvedCalls = 0;
+            libraryService.resolveTrackReference = async (ref) => {
+                resolvedCalls++;
+                return ref === CONTENT_REF ? makeTrack('ref1') : null;
+            };
+            try {
+                capturedRequests.length = 0;
+                const jump = await callTool('playback_jump_to', {target: CONTENT_REF});
+                assert.strictEqual(jump.ok, true, JSON.stringify(jump));
+                assert.deepStrictEqual(lastRequest('playback.jumpTo').params, {target: makeTrack('ref1').filePath});
+
+                const remove = await callTool('playback_remove_from_queue', {target: CONTENT_REF});
+                assert.strictEqual(remove.ok, true, JSON.stringify(remove));
+                assert.deepStrictEqual(lastRequest('playback.removeFromQueue').params, {target: makeTrack('ref1').filePath});
+
+                // 未命中的 contentId 保留原 target（交由渲染端队列匹配/报 TRACK_NOT_FOUND）
+                const unknown = await callTool('playback_jump_to', {target: UNKNOWN_REF});
+                assert.strictEqual(unknown.ok, true, JSON.stringify(unknown));
+                assert.deepStrictEqual(lastRequest('playback.jumpTo').params, {target: UNKNOWN_REF});
+
+                // playlist_play start：contentId 回曲库解析后在已解析队列中定位（ref1 → index 0）
+                const play = await callTool('playlist_play', {tracks: ['ref1', 'ref2'], start: CONTENT_REF});
+                assert.strictEqual(play.ok, true, JSON.stringify(play));
+                assert.strictEqual(lastRequest('playback.playPlaylist').params.startIndex, 0);
+                assert.ok(resolvedCalls >= 4, resolvedCalls);
+            } finally {
+                libraryService.resolveTrackReference = originalResolveTrack;
+            }
+        });
+
         await test('playback_get_state: passes through args to playback.getState unchanged (no clientRequestId)', async () => {
             const result = await callTool('playback_get_state', {includeQueue: false, upcomingLimit: 5});
             assert.strictEqual(result.ok, true, JSON.stringify(result));
@@ -711,8 +745,8 @@ async function mcpToolNames(port, token) {
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedAdmin.adminToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
 
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 24);
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 21);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 25);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 22);
 
             const persisted = JSON.parse(fs.readFileSync(path.join(userDataDir, 'agent-api-settings.json'), 'utf8'));
             assert.strictEqual(persisted.version, 2);

@@ -117,7 +117,7 @@ function resetFixtures() {
 
 resetFixtures();
 
-function makeTrack({id, filePath, title, artist, album, duration, genre, year, addedToCache}) {
+function makeTrack({id, filePath, title, artist, album, duration, genre, year, addedToCache, contentId}) {
     const stats = fs.statSync(filePath);
     return {
         fileId: id,
@@ -132,10 +132,13 @@ function makeTrack({id, filePath, title, artist, album, duration, genre, year, a
         album,
         duration,
         genre,
-        year
+        year,
+        ...(contentId ? {contentId} : {})
     };
 }
 
+const CONTENT_A = `sha256:${'a'.repeat(64)}`;
+const CONTENT_B = `sha256:${'b'.repeat(64)}`;
 const A_PATH = path.join(MUSIC, 'A.mp3');
 const E_PATH = path.join(MUSIC, 'z', 'Alpha2.flac');
 const B_PATH = path.join(MUSIC, 'sub', 'B.flac');
@@ -147,9 +150,9 @@ const X_PATH = path.join(OUTSIDE + '2', 'X.mp3');
 const BASE_TRACKS = [
     makeTrack({id: 'id-c', filePath: C_PATH, title: 'Gamma', artist: 'Art A', album: 'Alb3', duration: 240, genre: [], year: 2018, addedToCache: 3000}),
     makeTrack({id: 'id-o', filePath: O_PATH, title: 'Omega', artist: 'Art O', album: 'Alb6', duration: 150, genre: 'Ambient', year: 2017, addedToCache: 4000}),
-    makeTrack({id: 'id-a', filePath: A_PATH, title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200, genre: ['Rock', 'Alt'], year: 2020, addedToCache: 1000}),
+    makeTrack({id: 'id-a', filePath: A_PATH, title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200, genre: ['Rock', 'Alt'], year: 2020, addedToCache: 1000, contentId: CONTENT_A}),
     makeTrack({id: 'id-e', filePath: E_PATH, title: 'Alpha', artist: 'Art E', album: 'Alb5', duration: 210, genre: ['Electronic'], year: 2021, addedToCache: 1500}),
-    makeTrack({id: 'id-b', filePath: B_PATH, title: 'beta', artist: 'Art B', album: 'Alb2', duration: 180, genre: 'Jazz', year: 2019, addedToCache: 2000}),
+    makeTrack({id: 'id-b', filePath: B_PATH, title: 'beta', artist: 'Art B', album: 'Alb2', duration: 180, genre: 'Jazz', year: 2019, addedToCache: 2000, contentId: CONTENT_B}),
     makeTrack({id: 'id-d', filePath: D_PATH, title: 'Delta', artist: 'Art D', album: 'Alb4', duration: 230, genre: ['Pop'], year: 2022, addedToCache: 500}),
     makeTrack({id: 'id-x', filePath: X_PATH, title: 'Xi', artist: 'Art X', album: 'Alb7', duration: 100, genre: ['Noise'], year: 2016, addedToCache: 5000})
 ];
@@ -438,7 +441,7 @@ async function main() {
     };
 
     await group('注册与参数 schema', async () => {
-        for (const name of ['library_get_folders', 'library_search_tracks', 'library_list_playlists', 'library_get_playlist',
+        for (const name of ['library_get_folders', 'library_search_tracks', 'library_similar_tracks', 'library_list_playlists', 'library_get_playlist',
             'library_add_tracks', 'library_add_folder', 'analysis_status', 'analysis_run']) {
             ok(`registered ${name}`, registry.has(name));
         }
@@ -519,8 +522,10 @@ async function main() {
         eq('无过滤 total=7 offset=0 limit=50', [data.total, data.offset, data.limit, data.items.length], [7, 0, 50, 7]);
         eq('默认 title asc（Alpha 同值按 filePath 稳定）', ids(data.items), ['id-a', 'id-e', 'id-b', 'id-d', 'id-c', 'id-o', 'id-x']);
         const itemA = data.items.find((i) => i.fileId === 'id-a');
-        eq('item 字段恰好 11 个', Object.keys(itemA).sort(),
-            ['album', 'analyzed', 'artist', 'duration', 'fileId', 'fileName', 'filePath', 'genre', 'tags', 'title', 'year']);
+        eq('item 字段恰好 12 个', Object.keys(itemA).sort(),
+            ['album', 'analyzed', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'genre', 'tags', 'title', 'year']);
+        eq('A contentId 返回', itemA.contentId, CONTENT_A);
+        eq('无 contentId 的曲目返回 null', data.items.find((i) => i.fileId === 'id-c').contentId, null);
         eq('genre 数组 → 逗号字符串', itemA.genre, 'Rock, Alt');
         eq('未返回 embeddedLyrics/cover 等大字段', ['embeddedLyrics', 'cover', 'hasCover'].filter((k) => k in itemA), []);
         eq('tags 字段恰好 8 个', Object.keys(itemA.tags).sort(),
@@ -675,10 +680,10 @@ async function main() {
             {id: 'p1', name: 'Road Trip', description: 'driving', createdAt: 101, updatedAt: 102});
         eq('p1 tracks 按 trackIds 顺序且跳过 missing-1', ids(byId.tracks), ['id-a', 'id-b']);
         eq('p1 missingTrackIds', byId.missingTrackIds, ['missing-1']);
-        eq('TrackSummary 恰好 7 字段', Object.keys(byId.tracks[0]).sort(),
-            ['album', 'artist', 'duration', 'fileId', 'fileName', 'filePath', 'title']);
+        eq('TrackSummary 恰好 8 字段', Object.keys(byId.tracks[0]).sort(),
+            ['album', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'title']);
         eq('TrackSummary 值', byId.tracks[0], {
-            fileId: 'id-a', filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200
+            fileId: 'id-a', contentId: CONTENT_A, filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200
         });
 
         eq('按 name 精确', ids((await dataOf('library_get_playlist', {name: 'Road Trip'})).tracks), ['id-a', 'id-b']);
@@ -760,14 +765,46 @@ async function main() {
         })()), 'INVALID_ARGUMENT');
     });
 
+    await group('resolvePlaylistForPlay：contentId 引用与暴露', async () => {
+        const aVariant = A_PATH.replace(/\\/g, '/').toUpperCase();
+        const r1 = await service.resolvePlaylistForPlay({tracks: [CONTENT_A, 'id-b', aVariant]});
+        eq('contentId + fileId + 归一化路径混合解析并保持顺序', ids(r1.tracks), ['id-a', 'id-b', 'id-a']);
+        eq('PlaybackTrack 携带 contentId', r1.tracks[0].contentId, CONTENT_A);
+        eq('fileId 命中时同时携带该曲 contentId', r1.tracks[1].contentId, CONTENT_B);
+
+        const r2 = await service.resolvePlaylistForPlay({tracks: [CONTENT_A.toUpperCase(), `  ${CONTENT_A}  `]});
+        eq('contentId 大小写/首尾空白容忍且规范化为小写', r2.tracks.map((t) => t.contentId), [CONTENT_A, CONTENT_A]);
+
+        const r3 = await service.resolvePlaylistForPlay({tracks: [C_PATH]});
+        ok('无 contentId 的 PlaybackTrack 不携带该键', !('contentId' in r3.tracks[0]), r3.tracks[0]);
+
+        const badContent = `sha256:${'f'.repeat(64)}`;
+        let badCode = 'ok';
+        let badDetails = null;
+        try {
+            await service.resolvePlaylistForPlay({tracks: [badContent]});
+        } catch (error) {
+            badCode = error.code;
+            badDetails = error.details;
+        }
+        eq('未知 contentId → TRACK_NOT_FOUND', badCode, 'TRACK_NOT_FOUND');
+        eq('details.unresolved 保留原引用', badDetails && badDetails.unresolved, [badContent]);
+
+        const byContent = await service.resolveTrackReference(CONTENT_B);
+        eq('resolveTrackReference(contentId) 返回对应曲目', byContent && byContent.fileId, 'id-b');
+        eq('resolveTrackReference(无 contentId 的 fileId)', (await service.resolveTrackReference('id-c')).fileId, 'id-c');
+        eq('resolveTrackReference(未知引用) 返回 null', await service.resolveTrackReference('no-such'), null);
+    });
+
     await group('library_add_tracks', async () => {
         const new1 = path.join(MUSIC, 'new1.mp3');
         const new2 = path.join(MUSIC, 'new2.flac');
         const baseCount = manager.tracks.length;
         const r1 = await dataOf('library_add_tracks', {paths: [new1, new2], analyze: false});
         eq('analyze=false：added 2 首', r1.added.length, 2);
-        eq('added 的 TrackSummary 7 字段', Object.keys(r1.added[0]).sort(),
-            ['album', 'artist', 'duration', 'fileId', 'fileName', 'filePath', 'title']);
+        eq('added 的 TrackSummary 8 字段', Object.keys(r1.added[0]).sort(),
+            ['album', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'title']);
+        eq('新增曲目尚未计算 contentId → null', r1.added[0].contentId, null);
         eq('added 顺序与路径', r1.added.map((t) => t.filePath), [new1, new2]);
         eq('existing/failed 为空', [r1.existing, r1.failed], [[], []]);
         eq('都已在注册根内 → outsideRegisteredFolders 为空', r1.outsideRegisteredFolders, []);
@@ -989,6 +1026,134 @@ async function main() {
         const stats = service.getStats();
         eq('totalTracks/analyzedTracks', [stats.totalTracks, stats.analyzedTracks], [manager.tracks.length, 4]);
         eq('radio 摘要', stats.radio, {ready: true, count: 4, model: 'test-model', generatedAt: '2026-01-01 00:00:00'});
+    });
+
+    await group('library_similar_tracks：主路径 / k / 引用 / 与 radio 同分', async () => {
+        const base = await dataOf('library_similar_tracks', {seed: 'id-a'});
+        eq('默认 k=10：只返回已分析且曲库内的相似曲目（降序，排除 seed）', ids(base.results), ['id-e', 'id-d', 'id-b']);
+        eq('seed 字段集合', Object.keys(base.seed).sort(),
+            ['album', 'analyzed', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'title']);
+        eq('seed 摘要', [base.seed.fileId, base.seed.analyzed, base.seed.contentId, base.seed.filePath],
+            ['id-a', true, CONTENT_A, A_PATH]);
+        eq('result 字段集合（未请求 explain）', Object.keys(base.results[0]).sort(),
+            ['album', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'score', 'tags', 'title']);
+        ok('无 breakdown 字段', !('breakdown' in base.results[0]));
+        ok('分数严格降序', base.results[0].score > base.results[1].score && base.results[1].score > base.results[2].score,
+            base.results.map((r) => r.score));
+        ok('未分析曲目（C/O/X）不在结果中',
+            base.results.every((r) => !['id-c', 'id-o', 'id-x'].includes(r.fileId)));
+        eq('结果 contentId：已计算曲目返回哈希、未计算返回 null',
+            base.results.map((r) => r.contentId), [null, null, CONTENT_B]);
+
+        // 与 radio 同一打分口径：buildChain（explore=0, rng=0 固定选 top1）的下一首应与 top1 路径/分数一致
+        const chain = similarity.buildChain(A_PATH, {explore: 0, rng: () => 0, limit: 2});
+        eq('radio 链首为 seed 自身', norm(chain[0].path), norm(A_PATH));
+        eq('radio 下一首路径 === similar top1', norm(chain[1].path), norm(base.results[0].filePath));
+        eq('radio 下一首分数 === similar top1 分数', chain[1].score, base.results[0].score);
+        const rawScores = similarity.scoreAll(similarity.indexOf(A_PATH));
+        eq('similar top1 分数 === scoreAll（float32）', base.results[0].score, rawScores[similarity.indexOf(E_PATH)]);
+        eq('similar top2 分数 === scoreAll', base.results[1].score, rawScores[similarity.indexOf(D_PATH)]);
+
+        const byContent = await dataOf('library_similar_tracks', {seed: CONTENT_A});
+        eq('seed=contentId 与 fileId 结果完全一致', byContent, base);
+        const byUpperContent = await dataOf('library_similar_tracks', {seed: CONTENT_A.toUpperCase()});
+        eq('seed=大写 contentId 等价', byUpperContent, base);
+        const byPath = await dataOf('library_similar_tracks', {seed: A_PATH.replace(/\\/g, '/').toUpperCase()});
+        eq('seed=归一化路径 结果一致', byPath, base);
+
+        eq('k=1', ids((await dataOf('library_similar_tracks', {seed: 'id-a', k: 1})).results), ['id-e']);
+        eq('k=2', ids((await dataOf('library_similar_tracks', {seed: 'id-a', k: 2})).results), ['id-e', 'id-d']);
+        eq('k=50（超过候选数仍不超过 k）',
+            ids((await dataOf('library_similar_tracks', {seed: 'id-a', k: 50})).results), ['id-e', 'id-d', 'id-b']);
+
+        for (const [label, args] of [
+            ['缺少 seed', {}],
+            ['seed 空串', {seed: ''}],
+            ['seed 非字符串', {seed: 1}],
+            ['k=0', {seed: 'id-a', k: 0}],
+            ['k=51', {seed: 'id-a', k: 51}],
+            ['k 非整数', {seed: 'id-a', k: 1.5}],
+            ['explain 非布尔', {seed: 'id-a', explain: 'yes'}],
+            ['pool 空数组', {seed: 'id-a', pool: []}],
+            ['pool 非数组', {seed: 'id-a', pool: 'id-b'}],
+            ['pool 含非字符串', {seed: 'id-a', pool: [1]}],
+            ['未知参数', {seed: 'id-a', bogus: 1}]
+        ]) {
+            eq(`${label} → INVALID_ARGUMENT`, (await errorOf('library_similar_tracks', args)).code, 'INVALID_ARGUMENT');
+        }
+        const missingSeed = await errorOf('library_similar_tracks', {seed: 'no-such-track'});
+        eq('无效 seed → TRACK_NOT_FOUND', missingSeed.code, 'TRACK_NOT_FOUND');
+        eq('无效 seed details.unresolved', missingSeed.details.unresolved, ['no-such-track']);
+    });
+
+    await group('library_similar_tracks：explain / pool / 未分析 / 电台不可用', async () => {
+        const explained = await dataOf('library_similar_tracks', {seed: 'id-a', explain: true, k: 2});
+        eq('explain 结果字段集合', Object.keys(explained.results[0]).sort(),
+            ['album', 'artist', 'breakdown', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'score', 'tags', 'title']);
+        const breakdown = explained.results[0].breakdown;
+        eq('breakdown 字段集合', Object.keys(breakdown).sort(), ['bpm', 'emb', 'key', 'mood', 'style', 'total']);
+        eq('零向量 fixture：emb/style/mood 贡献为 0', [breakdown.emb, breakdown.style, breakdown.mood], [0, 0, 0]);
+        ok('bpm/key 贡献为正', breakdown.bpm > 0 && breakdown.key > 0, breakdown);
+        eq('breakdown.total === score（float32 逐位一致）', breakdown.total, explained.results[0].score);
+        ok('五分量之和与 total 仅差 float32 舍入误差（<1e-6）',
+            Math.abs((breakdown.emb + breakdown.style + breakdown.mood + breakdown.bpm + breakdown.key) - breakdown.total) < 1e-6,
+            breakdown);
+        eq('breakdown 与 SimilarityService.scoreBreakdown 一致', breakdown, similarity.scoreBreakdown(A_PATH, E_PATH));
+        ok('第二项 breakdown 独立计算', explained.results[1].breakdown &&
+            explained.results[1].breakdown.total === explained.results[1].score);
+
+        const pooled = await dataOf('library_similar_tracks', {seed: 'id-a', pool: ['id-b', 'id-d']});
+        eq('pool 限定候选：只返回池内且按分数降序', ids(pooled.results), ['id-d', 'id-b']);
+        const pooledRefs = await dataOf('library_similar_tracks', {
+            seed: CONTENT_A,
+            pool: [CONTENT_B, D_PATH.replace(/\\/g, '/').toUpperCase()]
+        });
+        eq('pool 支持 contentId / 归一化 filePath', ids(pooledRefs.results), ['id-d', 'id-b']);
+        eq('pool 重复引用去重', ids((await dataOf('library_similar_tracks', {seed: 'id-a', pool: ['id-b', 'id-b']})).results),
+            ['id-b']);
+        eq('pool 含未分析曲目被忽略', ids((await dataOf('library_similar_tracks', {seed: 'id-a', pool: ['id-b', 'id-c']})).results),
+            ['id-b']);
+        eq('pool 仅未分析 → 空结果', (await dataOf('library_similar_tracks', {seed: 'id-a', pool: ['id-c']})).results, []);
+        eq('pool 仅 seed → 空结果（排除自身）', (await dataOf('library_similar_tracks', {seed: 'id-a', pool: ['id-a']})).results, []);
+
+        const poolError = await errorOf('library_similar_tracks', {seed: 'id-a', pool: ['id-b', 'missing-pool-ref']});
+        eq('pool 无效引用 → TRACK_NOT_FOUND', poolError.code, 'TRACK_NOT_FOUND');
+        eq('pool 错误 details 明确字段与未解析值', poolError.details, {field: 'pool', unresolved: ['missing-pool-ref']});
+
+        const bOnly = await dataOf('library_similar_tracks', {seed: 'id-a', pool: [CONTENT_B], explain: true});
+        eq('结果只含池内 B', ids(bOnly.results), ['id-b']);
+        eq('结果 contentId 返回哈希', bOnly.results[0].contentId, CONTENT_B);
+        eq('结果 tags 叠加 labelOverrides（jazz/calm/-0.1/0.9）', bOnly.results[0].tags,
+            {style: 'jazz', mood: 'calm', tempo: 90, keyIndex: 9, keyName: 'A', keyMode: 'minor', valence: -0.1, arousal: 0.9});
+        eq('pool + explain：total === score', bOnly.results[0].breakdown.total, bOnly.results[0].score);
+
+        const unanalyzed = await dataOf('library_similar_tracks', {seed: 'id-c'});
+        eq('未分析 seed 不报错：空 results + SEED_NOT_ANALYZED', [unanalyzed.results, unanalyzed.reason], [[], 'SEED_NOT_ANALYZED']);
+        ok('未分析 seed 附 hint', typeof unanalyzed.hint === 'string' && unanalyzed.hint.length > 0, unanalyzed.hint);
+        eq('seed 摘要标记 analyzed=false / contentId=null', [unanalyzed.seed.fileId, unanalyzed.seed.analyzed, unanalyzed.seed.contentId],
+            ['id-c', false, null]);
+
+        const missingRadioDir = path.join(CASE_DIR, 'radio-missing');
+        ensureDir(missingRadioDir);
+        const noRadioSimilarity = new SimilarityService(
+            missingRadioDir, undefined, path.join(CASE_DIR, 'no-shipped-radio'));
+        const noRadioService = new AgentLibraryService({
+            libraryCacheManager: manager,
+            similarity: noRadioSimilarity,
+            libraryController,
+            settingsController: settings,
+            analysisController,
+            userDataDir: USER_DATA
+        });
+        const noRadioRegistry = new ToolRegistry();
+        noRadioService.registerTools(noRadioRegistry);
+        const unavailable = await noRadioRegistry.call('library_similar_tracks', {seed: 'id-a'});
+        ok('电台数据不可用不抛错（ok:true）', unavailable.ok, unavailable);
+        eq('电台数据不可用：空 results + RADIO_DATA_UNAVAILABLE',
+            [unavailable.data.results, unavailable.data.reason], [[], 'RADIO_DATA_UNAVAILABLE']);
+        ok('电台数据不可用附 hint', typeof unavailable.data.hint === 'string' && unavailable.data.hint.length > 0);
+        eq('seed 可正常解析并标注 analyzed=false',
+            [unavailable.data.seed.fileId, unavailable.data.seed.analyzed], ['id-a', false]);
     });
 
     await group('10k 合成曲库性能（§9.1 < 200ms）', async () => {

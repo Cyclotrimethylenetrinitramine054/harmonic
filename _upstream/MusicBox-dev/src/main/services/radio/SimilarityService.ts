@@ -85,6 +85,29 @@ export interface RadioPick {
     track: RadioTrack;
 }
 
+/**
+ * 相似度分量贡献（已乘 RADIO_WEIGHTS，与 radio 打分同一口径）。
+ * emb/style/mood 为向量点积乘权重，bpm/key 为接近度乘权重。
+ * 分量按双精度给出；total 与 score 一样是 Float32 存储值（Math.fround(五项之和)），
+ * 因此 breakdown.total 与相似度 score 逐位一致，五项直接相加与 total 仅差 float32 舍入误差。
+ */
+export interface RadioScoreBreakdown {
+    emb: number;
+    style: number;
+    mood: number;
+    bpm: number;
+    key: number;
+    total: number;
+}
+
+export interface RadioSimilarOptions {
+    /**
+     * 候选池（曲目路径）：只在给定集合内选相似（与 buildChain 的 pool 语义一致）。
+     * 空数组或缺省 = 全库；池中无法在分析快照定位的路径忽略；无可用候选返回 []。
+     */
+    pool?: string[];
+}
+
 export interface RadioNextOptions {
     /** 探索度 0–1，越大越随机 */
     explore?: number;
@@ -400,18 +423,73 @@ export class SimilarityService {
         return out;
     }
 
-    /** 给定曲目的 top-K 近邻（不含自身） */
-    similar(filePath: string, k = 20): RadioPick[] {
+    /** 给定曲目的 top-K 近邻（不含自身）；可选 pool 限定候选集合（与 buildChain 同语义） */
+    similar(filePath: string, k = 20, options: RadioSimilarOptions = {}): RadioPick[] {
         const index = this.indexOf(filePath);
         const payload = this.payload;
         const scores = this.scoreAll(index);
         if (!payload || !scores) return [];
 
+        let allowance: Set<number> | null = null;
+        if (Array.isArray(options.pool) && options.pool.length > 0) {
+            allowance = new Set<number>();
+            for (const candidatePath of options.pool) {
+                const candidateIndex = this.indexOf(candidatePath);
+                if (candidateIndex >= 0) allowance.add(candidateIndex);
+            }
+            if (allowance.size === 0) return [];
+        }
+
         const order = Array.from({length: payload.count}, (_, i) => i)
-            .filter((i) => i !== index)
+            .filter((i) => i !== index && (!allowance || allowance.has(i)))
             .sort((a, b) => scores[b] - scores[a])
             .slice(0, Math.max(1, k));
         return order.map((i) => ({path: payload.tracks[i].path, score: scores[i], track: payload.tracks[i]}));
+    }
+
+    /**
+     * 计算两首曲目之间的分量贡献（与 scoreAll 完全一致的公式与权重；用于 explain）。
+     * 任一路径不在分析快照中返回 null；自身对自身与 scoreAll 一样特判为总分 1。
+     */
+    scoreBreakdown(seedPath: string, candidatePath: string): RadioScoreBreakdown | null {
+        const seedIndex = this.indexOf(seedPath);
+        const candidateIndex = this.indexOf(candidatePath);
+        const payload = this.payload;
+        const vectors = this.vectors;
+        if (!payload || !vectors || seedIndex < 0 || candidateIndex < 0
+            || seedIndex >= payload.count || candidateIndex >= payload.count) {
+            return null;
+        }
+        if (seedIndex === candidateIndex) {
+            return {emb: 1, style: 0, mood: 0, bpm: 0, key: 0, total: 1};
+        }
+
+        const {dim, moodDim, styleDim, offsets} = payload;
+        const seed = payload.tracks[seedIndex];
+        const candidate = payload.tracks[candidateIndex];
+        const seedEmb = offsets.emb + seedIndex * dim;
+        const candidateEmb = offsets.emb + candidateIndex * dim;
+        let embDot = 0;
+        for (let d = 0; d < dim; d++) embDot += vectors[seedEmb + d] * vectors[candidateEmb + d];
+
+        const seedMood = offsets.mood + seedIndex * moodDim;
+        const candidateMood = offsets.mood + candidateIndex * moodDim;
+        let moodDot = 0;
+        for (let d = 0; d < moodDim; d++) moodDot += vectors[seedMood + d] * vectors[candidateMood + d];
+
+        const seedStyle = offsets.style + seedIndex * styleDim;
+        const candidateStyle = offsets.style + candidateIndex * styleDim;
+        let styleDot = 0;
+        for (let d = 0; d < styleDim; d++) styleDot += vectors[seedStyle + d] * vectors[candidateStyle + d];
+
+        // 与 scoreAll 相同的加法顺序；scoreAll 把结果存入 Float32Array，
+        // 这里同样用 Math.fround 得到与 score 完全一致的 total。
+        const emb = RADIO_WEIGHTS.emb * embDot;
+        const style = RADIO_WEIGHTS.style * styleDot;
+        const mood = RADIO_WEIGHTS.mood * moodDot;
+        const bpm = RADIO_WEIGHTS.bpm * bpmSimilarity(seed.tempo, candidate.tempo);
+        const key = RADIO_WEIGHTS.key * keySimilarity(seed.keyIndex, candidate.keyIndex);
+        return {emb, style, mood, bpm, key, total: Math.fround(emb + style + mood + bpm + key)};
     }
 
     /**

@@ -16,6 +16,8 @@ export type AgentTokenScope = 'control' | 'admin';
 /** 发往渲染进程用于设置播放队列的最小曲目对象（与渲染层 Track 兼容的超集） */
 export interface PlaybackTrack {
     fileId?: string;
+    /** 稳定内容 ID（`sha256:<hex>`，仅当曲库条目已计算时携带；与 fileId/filePath 并存） */
+    contentId?: string;
     filePath: string;
     fileName?: string;
     title: string;
