@@ -1,8 +1,10 @@
 'use strict';
 
 /**
- * Agent API 协议层测试：AgentApiServer / AgentAuth / McpHandler / RestRouter（假 executor，纯 Node，无 Electron）。
- * 依赖：先由 run-tests.cjs 把主进程编译到 temp/agent-api-w5/build（或设置 AGENT_API_BUILD_DIR）。
+ * Agent API 协议层测试（P0）：AgentApiServer / AgentAuth / McpHandler / RestRouter（假 executor，纯 Node，无 Electron）。
+ * 覆盖：24 工具、control(21)/admin(24) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
+ * MCP 会话不绑定 scope、REST 24 条路由与 5 条新路由、幂等 clientRequestId、鉴权/边界。
+ * 依赖：先由 run-tests.cjs 把主进程编译到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-protocol.cjs
  */
 
@@ -10,13 +12,32 @@ const assert = require('assert');
 const http = require('http');
 const path = require('path');
 const {agentModule} = require(path.join(__dirname, '_paths.cjs'));
-const {EXPECTED_TOOL_NAMES, APP_VERSION, registerFakeTools} = require(path.join(__dirname, 'fake-tools.cjs'));
+const {
+    EXPECTED_TOOL_NAMES,
+    CONTROL_TOOL_NAMES,
+    ADMIN_ONLY_TOOL_NAMES,
+    APP_VERSION,
+    registerFakeTools,
+    countOf,
+    resetCounts
+} = require(path.join(__dirname, 'fake-tools.cjs'));
 
 const {ToolRegistry, ToolError, TOOL_DEFINITIONS} = agentModule('ToolRegistry');
 const {AgentApiServer} = agentModule('AgentApiServer');
 const {McpHandler} = agentModule('McpHandler');
+const {AGENT_REST_ROUTES} = agentModule('RestRouter');
 
-const TOKEN = 'w1-test-token-0123456789abcdefghijklmnopqrstu';
+const TOKENS = {control: 'c'.repeat(43), admin: 'a'.repeat(43)};
+const LEGACY_TOKEN = 'l'.repeat(43);
+const APP_VERSION_EXPECTED = APP_VERSION;
+
+const NEW_ROUTE_KEYS = [
+    'POST /api/v1/player/play-track',
+    'POST /api/v1/player/queue/insert-next',
+    'POST /api/v1/player/queue/jump',
+    'POST /api/v1/player/queue/remove',
+    'GET /api/v1/player/operation'
+];
 
 let passed = 0;
 let failed = 0;
@@ -27,7 +48,7 @@ async function test(name, fn) {
         console.log(`PASS  ${name}`);
     } catch (error) {
         failed++;
-        console.error(`FAIL  ${name}\n      ${error && error.stack ? error.stack.split('\n').slice(0, 3).join('\n      ') : error}`);
+        console.error(`FAIL  ${name}\n      ${error && error.stack ? error.stack.split('\n').slice(0, 4).join('\n      ') : error}`);
     }
 }
 
@@ -38,20 +59,28 @@ function sleep(ms) {
 async function startServer(options = {}) {
     const registry = options.registry ?? new ToolRegistry();
     if (!options.registry) registerFakeTools(registry, ToolError);
-    const server = new AgentApiServer({
+    const serverOptions = {
         registry,
-        token: options.token ?? TOKEN,
         appVersion: APP_VERSION,
-        mcpHandler: options.mcpHandler,
         logger: () => {}
-    });
+    };
+    if (options.tokens !== undefined) {
+        serverOptions.tokens = options.tokens;
+        if (options.token !== undefined) serverOptions.token = options.token;
+    } else if (options.token !== undefined) {
+        serverOptions.token = options.token;
+    } else {
+        serverOptions.tokens = TOKENS;
+    }
+    if (options.mcpHandler) serverOptions.mcpHandler = options.mcpHandler;
+    const server = new AgentApiServer(serverOptions);
     const port = await server.listen(0);
     return {server, registry, port, base: `http://127.0.0.1:${port}`};
 }
 
 async function api(port, method, pathname, options = {}) {
     const headers = {...(options.headers ?? {})};
-    const token = options.token === undefined ? TOKEN : options.token;
+    const token = options.token === undefined ? TOKENS.admin : options.token;
     if (token !== null) headers.Authorization = `Bearer ${token}`;
     let payload;
     if (options.rawBody !== undefined) {
@@ -111,17 +140,36 @@ function mcp(port, message, options = {}) {
     return api(port, 'POST', '/mcp', {token: options.token, headers, body: message});
 }
 
-async function initialize(port, protocolVersion = '2025-11-25') {
+async function initialize(port, protocolVersion = '2025-11-25', token = TOKENS.admin) {
     const response = await mcp(port, {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: {protocolVersion, capabilities: {}, clientInfo: {name: 'w1-test', version: '1.0'}}
-    });
+        params: {protocolVersion, capabilities: {}, clientInfo: {name: 'p0-test', version: '1.0'}}
+    }, {token});
     assert.strictEqual(response.status, 200, `initialize status ${response.status}: ${response.text}`);
     const sessionId = response.headers.get('mcp-session-id');
     assert.ok(sessionId, 'initialize must return Mcp-Session-Id');
     return {response, sessionId};
+}
+
+function assertToolsShape(tools) {
+    for (const tool of tools) {
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(tool, 'requiredScope'), false, `${tool.name} must not expose requiredScope`);
+        assert.deepStrictEqual(Object.keys(tool).sort(), ['annotations', 'description', 'inputSchema', 'name'], `${tool.name} keys`);
+        assert.strictEqual(tool.inputSchema.type, 'object');
+        assert.ok(typeof tool.description === 'string' && tool.description.length > 0);
+        assert.ok(tool.annotations && typeof tool.annotations === 'object');
+        const properties = tool.inputSchema.properties ?? {};
+        const isReadOnly = tool.annotations.readOnlyHint === true;
+        if (isReadOnly) {
+            assert.strictEqual(Object.prototype.hasOwnProperty.call(properties, 'clientRequestId'), false,
+                `${tool.name} is read-only and must not expose clientRequestId`);
+        } else {
+            assert.strictEqual(Object.prototype.hasOwnProperty.call(properties, 'clientRequestId'), true,
+                `${tool.name} is a write tool and must expose clientRequestId`);
+        }
+    }
 }
 
 (async () => {
@@ -130,7 +178,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         const first = await startServer();
         const registry = new ToolRegistry();
         registerFakeTools(registry, ToolError);
-        const secondServer = new AgentApiServer({registry, token: TOKEN, appVersion: APP_VERSION, logger: () => {}});
+        const secondServer = new AgentApiServer({registry, tokens: TOKENS, appVersion: APP_VERSION, logger: () => {}});
         let conflict = null;
         try {
             await secondServer.listen(first.port);
@@ -160,7 +208,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         // 端口可被重新监听
         const thirdRegistry = new ToolRegistry();
         registerFakeTools(thirdRegistry, ToolError);
-        const third = new AgentApiServer({registry: thirdRegistry, token: TOKEN, appVersion: APP_VERSION, logger: () => {}});
+        const third = new AgentApiServer({registry: thirdRegistry, tokens: TOKENS, appVersion: APP_VERSION, logger: () => {}});
         const rebound = await third.listen(first.port);
         assert.strictEqual(rebound, first.port);
         third.close();
@@ -195,7 +243,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
 
             const badHost = await rawRequest(started.port, {
                 path: '/api/v1/system',
-                headers: {Host: 'evil.example', Authorization: `Bearer ${TOKEN}`}
+                headers: {Host: 'evil.example', Authorization: `Bearer ${TOKENS.admin}`}
             });
             assert.strictEqual(badHost.status, 403);
             assert.strictEqual(badHost.json.error.code, 'FORBIDDEN');
@@ -206,7 +254,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
                 headers: {
                     Host: `127.0.0.1:${started.port}`,
                     Origin: 'http://127.0.0.1:7152',
-                    Authorization: `Bearer ${TOKEN}`
+                    Authorization: `Bearer ${TOKENS.admin}`
                 }
             });
             assert.strictEqual(withOrigin.status, 403);
@@ -227,6 +275,34 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         }
     });
 
+    await test('auth: tokens option takes priority over legacy token; legacy single token still works as admin', async () => {
+        const priority = await startServer({tokens: TOKENS, token: LEGACY_TOKEN});
+        try {
+            assert.strictEqual((await api(priority.port, 'GET', '/api/v1/system', {token: LEGACY_TOKEN})).status, 401);
+            assert.strictEqual((await api(priority.port, 'GET', '/api/v1/system', {token: TOKENS.control})).status, 200);
+            assert.strictEqual((await api(priority.port, 'GET', '/api/v1/system', {token: TOKENS.admin})).status, 200);
+        } finally {
+            priority.server.close();
+        }
+
+        const legacy = await startServer({token: LEGACY_TOKEN});
+        try {
+            assert.strictEqual((await api(legacy.port, 'GET', '/api/v1/system', {token: LEGACY_TOKEN})).status, 200);
+            assert.strictEqual((await api(legacy.port, 'GET', '/api/v1/system', {token: TOKENS.control})).status, 401);
+            const run = await api(legacy.port, 'POST', '/api/v1/analysis/run', {token: LEGACY_TOKEN, body: {}});
+            assert.strictEqual(run.status, 200, run.text);
+            assert.strictEqual(run.json.data.started, true);
+            const {sessionId} = await initialize(legacy.port, '2025-11-25', LEGACY_TOKEN);
+            const list = await mcp(legacy.port, {jsonrpc: '2.0', id: 2, method: 'tools/list'}, {
+                token: LEGACY_TOKEN, sessionId
+            });
+            assert.strictEqual(list.status, 200);
+            assert.strictEqual(list.json.result.tools.length, 24);
+        } finally {
+            legacy.server.close();
+        }
+    });
+
     // ---------------------------------------------------------------- MCP
     await test('mcp: initialize negotiates version, returns session + capabilities + serverInfo', async () => {
         const started = await startServer();
@@ -238,7 +314,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             assert.strictEqual(unknown.response.json.jsonrpc, '2.0');
             assert.strictEqual(unknown.response.json.id, 1);
             assert.deepStrictEqual(unknown.response.json.result.capabilities, {tools: {listChanged: false}});
-            assert.deepStrictEqual(unknown.response.json.result.serverInfo, {name: 'harmonic', version: APP_VERSION});
+            assert.deepStrictEqual(unknown.response.json.result.serverInfo, {name: 'harmonic', version: APP_VERSION_EXPECTED});
             assert.match(unknown.sessionId, /^[A-Za-z0-9_-]{43}$/);
 
             const v2506 = await initialize(started.port, '2025-06-18');
@@ -254,7 +330,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         }
     });
 
-    await test('mcp: session enforcement, notification 202, ping, tools/list (19) and protocol header', async () => {
+    await test('mcp: session enforcement, notification 202, ping, tools/list (24) without requiredScope and protocol header', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -277,15 +353,14 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             const list = await mcp(port, {jsonrpc: '2.0', id: 8, method: 'tools/list'}, {sessionId});
             assert.strictEqual(list.status, 200);
             const tools = list.json.result.tools;
-            assert.strictEqual(TOOL_DEFINITIONS.length, 19);
-            assert.strictEqual(tools.length, 19);
+            assert.strictEqual(TOOL_DEFINITIONS.length, 24);
+            assert.strictEqual(tools.length, 24);
             assert.deepStrictEqual(tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
-            assert.deepStrictEqual(started.registry.list().map(tool => tool.name), EXPECTED_TOOL_NAMES);
-            for (const tool of tools) {
-                assert.strictEqual(tool.inputSchema.type, 'object');
-                assert.ok(tool.description.length > 0);
-                assert.ok(tool.annotations && typeof tool.annotations === 'object');
-            }
+            // registry.list() 内部带 requiredScope；对外 MCP 响应只含 4 个标准字段
+            const internal = started.registry.list();
+            assert.strictEqual(internal.length, 24);
+            assert.ok(internal.every(tool => tool.requiredScope === 'control' || tool.requiredScope === 'admin'));
+            assertToolsShape(tools);
 
             const badProtocol = await mcp(port, {jsonrpc: '2.0', id: 9, method: 'ping'}, {
                 sessionId,
@@ -306,6 +381,108 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             assert.strictEqual(unknownNotification.status, 202);
             const clientResponse = await mcp(port, {jsonrpc: '2.0', id: 12, result: {}}, {sessionId});
             assert.strictEqual(clientResponse.status, 202);
+        } finally {
+            started.server.close();
+        }
+    });
+
+    await test('mcp scope: control sees 21, admin 24, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
+        const started = await startServer();
+        const port = started.port;
+        try {
+            resetCounts();
+            const {sessionId: adminSession} = await initialize(port, '2025-11-25', TOKENS.admin);
+            const adminList = await mcp(port, {jsonrpc: '2.0', id: 2, method: 'tools/list'}, {
+                sessionId: adminSession, token: TOKENS.admin
+            });
+            assert.strictEqual(adminList.status, 200);
+            assert.strictEqual(adminList.json.result.tools.length, 24);
+            assert.deepStrictEqual(adminList.json.result.tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
+            assertToolsShape(adminList.json.result.tools);
+
+            const {sessionId: controlSession} = await initialize(port, '2025-11-25', TOKENS.control);
+            const controlList = await mcp(port, {jsonrpc: '2.0', id: 3, method: 'tools/list'}, {
+                sessionId: controlSession, token: TOKENS.control
+            });
+            assert.strictEqual(controlList.status, 200);
+            assert.strictEqual(controlList.json.result.tools.length, 21);
+            const controlNames = controlList.json.result.tools.map(tool => tool.name);
+            assert.deepStrictEqual(controlNames, CONTROL_TOOL_NAMES);
+            for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
+                assert.ok(!controlNames.includes(adminTool), `${adminTool} must be hidden from control list`);
+            }
+            assertToolsShape(controlList.json.result.tools);
+
+            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（21）
+            const mixedList = await mcp(port, {jsonrpc: '2.0', id: 4, method: 'tools/list'}, {
+                sessionId: adminSession, token: TOKENS.control
+            });
+            assert.strictEqual(mixedList.status, 200);
+            assert.strictEqual(mixedList.json.result.tools.length, 21);
+            const mixedAdminList = await mcp(port, {jsonrpc: '2.0', id: 5, method: 'tools/list'}, {
+                sessionId: controlSession, token: TOKENS.admin
+            });
+            assert.strictEqual(mixedAdminList.status, 200);
+            assert.strictEqual(mixedAdminList.json.result.tools.length, 24);
+
+            // registry.list(scope)
+            assert.strictEqual(started.registry.list('control').length, 21);
+            assert.strictEqual(started.registry.list('admin').length, 24);
+            assert.ok(started.registry.list('control').every(tool => tool.requiredScope === 'control'));
+            assert.deepStrictEqual(started.registry.list('control').map(tool => tool.name), CONTROL_TOOL_NAMES);
+
+            // control 令牌调用 admin-only 工具：HTTP 200 + isError=true + FORBIDDEN 信封，handler 不执行
+            const adminArgs = {
+                library_add_tracks: {paths: ['C:\\Music\\a.mp3']},
+                library_add_folder: {path: 'C:\\Music'},
+                analysis_run: {}
+            };
+            for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
+                const denied = await mcp(port, {
+                    jsonrpc: '2.0', id: 10, method: 'tools/call',
+                    params: {name: adminTool, arguments: adminArgs[adminTool]}
+                }, {sessionId: controlSession, token: TOKENS.control});
+                assert.strictEqual(denied.status, 200, denied.text);
+                assert.strictEqual(denied.json.result.isError, true);
+                const envelope = JSON.parse(denied.json.result.content[0].text);
+                assert.strictEqual(envelope.ok, false);
+                assert.strictEqual(envelope.error.code, 'FORBIDDEN');
+                assert.deepStrictEqual(envelope.error.details, {requiredScope: 'admin', scope: 'control'});
+                assert.strictEqual(countOf(adminTool), 0, `${adminTool} handler must not run for control`);
+            }
+            // 同一 admin 会话 + control 令牌也按 control 拒绝
+            const deniedMixed = await mcp(port, {
+                jsonrpc: '2.0', id: 11, method: 'tools/call',
+                params: {name: 'analysis_run', arguments: {}}
+            }, {sessionId: adminSession, token: TOKENS.control});
+            assert.strictEqual(deniedMixed.status, 200);
+            assert.strictEqual(deniedMixed.json.result.isError, true);
+            assert.strictEqual(JSON.parse(deniedMixed.json.result.content[0].text).error.code, 'FORBIDDEN');
+            assert.strictEqual(countOf('analysis_run'), 0);
+
+            // admin 令牌可用
+            const allowed = await mcp(port, {
+                jsonrpc: '2.0', id: 12, method: 'tools/call',
+                params: {name: 'analysis_run', arguments: {}}
+            }, {sessionId: adminSession, token: TOKENS.admin});
+            assert.strictEqual(allowed.status, 200);
+            assert.strictEqual(allowed.json.result.isError, false);
+            const allowedEnvelope = JSON.parse(allowed.json.result.content[0].text);
+            assert.strictEqual(allowedEnvelope.ok, true);
+            assert.strictEqual(allowedEnvelope.data.started, true);
+            assert.strictEqual(countOf('analysis_run'), 1);
+
+            // control 令牌可调用 P0 新增播放工具
+            const playTrack = await mcp(port, {
+                jsonrpc: '2.0', id: 13, method: 'tools/call',
+                params: {name: 'playback_play_track', arguments: {track: 'ref1'}}
+            }, {sessionId: controlSession, token: TOKENS.control});
+            assert.strictEqual(playTrack.status, 200);
+            assert.strictEqual(playTrack.json.result.isError, false);
+            const playEnvelope = JSON.parse(playTrack.json.result.content[0].text);
+            assert.strictEqual(playEnvelope.ok, true);
+            assert.deepStrictEqual(playEnvelope.data.echo, {track: 'ref1'});
+            assert.strictEqual(playEnvelope.data.queueMode, 'insertNext');
         } finally {
             started.server.close();
         }
@@ -380,6 +557,55 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         }
     });
 
+    await test('mcp: P0 new tool schemas validate clientRequestId and new params', async () => {
+        const started = await startServer();
+        const port = started.port;
+        try {
+            const {sessionId} = await initialize(port);
+            const call = async (name, args) => {
+                const response = await mcp(port, {
+                    jsonrpc: '2.0', id: 30, method: 'tools/call', params: {name, arguments: args}
+                }, {sessionId});
+                assert.strictEqual(response.status, 200);
+                return response.json.result;
+            };
+            const expectInvalid = async (name, args, label) => {
+                const result = await call(name, args);
+                assert.strictEqual(result.isError, true, `${label} should be invalid`);
+                const envelope = JSON.parse(result.content[0].text);
+                assert.strictEqual(envelope.error.code, 'INVALID_ARGUMENT', label);
+            };
+
+            await expectInvalid('playback_play_track', {}, 'play_track missing track');
+            await expectInvalid('playback_play_track', {track: 'a', queueMode: 'append'}, 'play_track bad queueMode');
+            await expectInvalid('playback_play_track', {track: 'a', clientRequestId: ''}, 'empty clientRequestId');
+            await expectInvalid('playback_play_track', {track: 'a', clientRequestId: 123}, 'non-string clientRequestId');
+            await expectInvalid('playback_play_track', {track: 'a', clientRequestId: 'x'.repeat(129)}, 'too long clientRequestId');
+            await expectInvalid('playback_insert_next', {tracks: []}, 'insert_next empty tracks');
+            await expectInvalid('playback_insert_next', {tracks: ['a'], clientRequestId: 'k', bogus: true}, 'insert_next extra arg');
+            await expectInvalid('playback_jump_to', {}, 'jump missing target');
+            await expectInvalid('playback_remove_from_queue', {target: -1}, 'remove negative target');
+            await expectInvalid('playback_get_operation', {}, 'operation missing operationId');
+            await expectInvalid('playback_get_state', {queueLimit: 501}, 'queueLimit > 500');
+            await expectInvalid('playback_get_state', {queueLimit: 0}, 'queueLimit < 1');
+            await expectInvalid('playback_get_state', {upcomingLimit: 21}, 'upcomingLimit > 20');
+            await expectInvalid('playback_get_state', {upcomingLimit: -1}, 'upcomingLimit < 0');
+            await expectInvalid('playlist_play', {tracks: ['a'], queueMode: 'bogus'}, 'queueMode enum');
+            await expectInvalid('playlist_play', {tracks: ['a'], persistExplore: 'yes'}, 'persistExplore type');
+            await expectInvalid('playlist_play', {tracks: ['a'], explore: 1.5}, 'explore range');
+            await expectInvalid('analysis_run', {clientRequestId: 'x'.repeat(129)}, 'analysis_run long clientRequestId');
+
+            // 写工具带合法 clientRequestId 成功且 handler 不见该参数
+            const insertOk = await call('playback_insert_next', {tracks: ['a', 'b'], clientRequestId: 'insert-1'});
+            assert.strictEqual(insertOk.isError, false);
+            const insertEnvelope = JSON.parse(insertOk.content[0].text);
+            assert.deepStrictEqual(insertEnvelope.data.echo, {tracks: ['a', 'b']});
+            assert.strictEqual(insertEnvelope.data.echo.clientRequestId, undefined);
+        } finally {
+            started.server.close();
+        }
+    });
+
     await test('mcp: malformed JSON -> 400/-32700, invalid request -> 400/-32600, GET 405, DELETE 204', async () => {
         const started = await startServer();
         const port = started.port;
@@ -440,7 +666,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
         });
         const server = new AgentApiServer({
             registry,
-            token: TOKEN,
+            tokens: TOKENS,
             appVersion: APP_VERSION,
             mcpHandler: handler,
             logger: () => {}
@@ -464,14 +690,26 @@ async function initialize(port, protocolVersion = '2025-11-25') {
     });
 
     // ---------------------------------------------------------------- REST
-    await test('rest: all 19 routes map to tools with query coercion and body passthrough', async () => {
+    await test('rest: all 24 routes cover 24 tools, with query coercion, body passthrough and 5 new P0 routes', async () => {
+        assert.strictEqual(TOOL_DEFINITIONS.length, 24);
+        assert.strictEqual(AGENT_REST_ROUTES.length, 24);
+        const routeKeys = AGENT_REST_ROUTES.map(route => `${route.method} ${route.path}`);
+        assert.strictEqual(new Set(routeKeys).size, 24);
+        assert.deepStrictEqual(
+            AGENT_REST_ROUTES.map(route => route.tool).sort(),
+            TOOL_DEFINITIONS.map(tool => tool.name).sort()
+        );
+        for (const key of NEW_ROUTE_KEYS) {
+            assert.ok(routeKeys.includes(key), `missing new route ${key}`);
+        }
+
         const started = await startServer();
         const port = started.port;
         try {
             const system = await api(port, 'GET', '/api/v1/system');
             assert.strictEqual(system.status, 200);
             assert.strictEqual(system.json.ok, true);
-            assert.strictEqual(system.json.data.version, APP_VERSION);
+            assert.strictEqual(system.json.data.version, APP_VERSION_EXPECTED);
             assert.strictEqual(system.headers.get('content-type'), 'application/json');
 
             const folders = await api(port, 'GET', '/api/v1/library/folders');
@@ -505,6 +743,9 @@ async function initialize(port, protocolVersion = '2025-11-25') {
 
             const state = await api(port, 'GET', '/api/v1/player/state?includeQueue=true&queueLimit=10');
             assert.deepStrictEqual(state.json.data.echo, {includeQueue: true, queueLimit: 10});
+            const stateP0 = await api(port, 'GET', '/api/v1/player/state?includeQueue=true&queueLimit=500&upcomingLimit=20');
+            assert.strictEqual(stateP0.status, 200);
+            assert.deepStrictEqual(stateP0.json.data.echo, {includeQueue: true, queueLimit: 500, upcomingLimit: 20});
 
             const addTracks = await api(port, 'POST', '/api/v1/library/tracks', {
                 body: {paths: ['C:\\a.mp3'], analyze: false}
@@ -539,12 +780,100 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             const mode = await api(port, 'POST', '/api/v1/player/mode', {body: {mode: 'radio'}});
             assert.deepStrictEqual(mode.json.data.echo, {mode: 'radio'});
 
+            // P0 新增 5 条路由
+            const playTrack = await api(port, 'POST', '/api/v1/player/play-track', {
+                body: {track: 'ref-1', queueMode: 'replace'}
+            });
+            assert.strictEqual(playTrack.status, 200, playTrack.text);
+            assert.deepStrictEqual(playTrack.json.data.echo, {track: 'ref-1', queueMode: 'replace'});
+
+            const insertNext = await api(port, 'POST', '/api/v1/player/queue/insert-next', {
+                body: {tracks: ['ref-1', 'ref-2']}
+            });
+            assert.strictEqual(insertNext.status, 200, insertNext.text);
+            assert.deepStrictEqual(insertNext.json.data.echo, {tracks: ['ref-1', 'ref-2']});
+
+            const jump = await api(port, 'POST', '/api/v1/player/queue/jump', {body: {target: 2}});
+            assert.strictEqual(jump.status, 200, jump.text);
+            assert.deepStrictEqual(jump.json.data.echo, {target: 2});
+
+            const remove = await api(port, 'POST', '/api/v1/player/queue/remove', {
+                body: {target: 'C:\\Music\\a.mp3'}
+            });
+            assert.strictEqual(remove.status, 200, remove.text);
+            assert.deepStrictEqual(remove.json.data.echo, {target: 'C:\\Music\\a.mp3'});
+
+            const operation = await api(port, 'GET', '/api/v1/player/operation?operationId=op-123');
+            assert.strictEqual(operation.status, 200, operation.text);
+            assert.strictEqual(operation.json.data.status, 'completed');
+            assert.deepStrictEqual(operation.json.data.echo, {operationId: 'op-123'});
+
+            const missingTarget = await api(port, 'POST', '/api/v1/player/queue/jump', {body: {}});
+            assert.strictEqual(missingTarget.status, 400);
+            assert.strictEqual(missingTarget.json.error.code, 'INVALID_ARGUMENT');
+            const missingOperationId = await api(port, 'GET', '/api/v1/player/operation');
+            assert.strictEqual(missingOperationId.status, 400);
+            assert.strictEqual(missingOperationId.json.error.code, 'INVALID_ARGUMENT');
+
             const wrongMethod = await api(port, 'GET', '/api/v1/player/play');
             assert.strictEqual(wrongMethod.status, 405);
             assert.strictEqual(wrongMethod.json.error.code, 'METHOD_NOT_ALLOWED');
             assert.strictEqual(wrongMethod.headers.get('allow'), 'POST');
             const wrongMethodDelete = await api(port, 'DELETE', '/api/v1/player/play');
             assert.strictEqual(wrongMethodDelete.status, 405);
+            const wrongMethodPlayTrack = await api(port, 'GET', '/api/v1/player/play-track');
+            assert.strictEqual(wrongMethodPlayTrack.status, 405);
+            assert.strictEqual(wrongMethodPlayTrack.headers.get('allow'), 'POST');
+            const wrongMethodOperation = await api(port, 'POST', '/api/v1/player/operation', {body: {}});
+            assert.strictEqual(wrongMethodOperation.status, 405);
+            assert.strictEqual(wrongMethodOperation.headers.get('allow'), 'GET');
+            const unknownQueue = await api(port, 'GET', '/api/v1/player/queue');
+            assert.strictEqual(unknownQueue.status, 404);
+            assert.strictEqual(unknownQueue.json.error.code, 'NOT_FOUND');
+        } finally {
+            started.server.close();
+        }
+    });
+
+    await test('rest scope: control allowed on control routes, 403 FORBIDDEN on admin-only; admin all allowed; setTokens live rotation', async () => {
+        const started = await startServer();
+        const port = started.port;
+        try {
+            for (const [route, body] of [
+                ['/api/v1/library/tracks', {paths: ['C:\\Music\\a.mp3']}],
+                ['/api/v1/library/folders', {path: 'C:\\Music'}],
+                ['/api/v1/analysis/run', {}]
+            ]) {
+                const denied = await api(port, 'POST', route, {token: TOKENS.control, body});
+                assert.strictEqual(denied.status, 403, `control POST ${route}: ${denied.text}`);
+                assert.strictEqual(denied.json.ok, false);
+                assert.strictEqual(denied.json.error.code, 'FORBIDDEN');
+                assert.deepStrictEqual(denied.json.error.details, {requiredScope: 'admin', scope: 'control'});
+                assert.strictEqual(denied.headers.get('cache-control'), 'no-store');
+                const allowed = await api(port, 'POST', route, {token: TOKENS.admin, body});
+                assert.strictEqual(allowed.status, 200, `admin POST ${route}: ${allowed.text}`);
+                assert.strictEqual(allowed.json.ok, true);
+            }
+            for (const [method, route, body] of [
+                ['GET', '/api/v1/system', undefined],
+                ['GET', '/api/v1/player/state?upcomingLimit=0', undefined],
+                ['POST', '/api/v1/player/play-track', {track: 'a'}],
+                ['POST', '/api/v1/player/queue/insert-next', {tracks: ['a']}],
+                ['POST', '/api/v1/player/queue/jump', {target: 0}],
+                ['POST', '/api/v1/player/queue/remove', {target: 0}],
+                ['GET', '/api/v1/player/operation?operationId=op-1', undefined]
+            ]) {
+                const normal = await api(port, method, route, {token: TOKENS.control, body});
+                assert.strictEqual(normal.status, 200, `control ${method} ${route}: ${normal.status} ${normal.text}`);
+                assert.strictEqual(normal.json.ok, true);
+            }
+
+            const newControl = 'n'.repeat(43);
+            started.server.setTokens({control: newControl, admin: TOKENS.admin});
+            assert.strictEqual((await api(port, 'GET', '/api/v1/system', {token: TOKENS.control})).status, 401);
+            assert.strictEqual((await api(port, 'GET', '/api/v1/system', {token: newControl})).status, 200);
+            assert.strictEqual((await api(port, 'POST', '/api/v1/analysis/run', {token: newControl, body: {}})).status, 403);
+            assert.strictEqual((await api(port, 'POST', '/api/v1/analysis/run', {token: TOKENS.admin, body: {}})).status, 200);
         } finally {
             started.server.close();
         }
@@ -582,7 +911,7 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             assert.strictEqual(badBodySchema.status, 400);
             assert.strictEqual(badBodySchema.json.error.code, 'INVALID_ARGUMENT');
 
-            // 与 RestRouter.httpStatusForToolError 一致：TRACK_NOT_FOUND → 404（docs/34 §5）
+            // 与 RestRouter.httpStatusForToolError 一致：TRACK_NOT_FOUND → 404
             const trackNotFound = await api(port, 'POST', '/api/v1/player/playlist', {
                 body: {tracks: ['fail']}
             });
@@ -599,6 +928,59 @@ async function initialize(port, protocolVersion = '2025-11-25') {
             assert.strictEqual(unknownRoute.json.error.code, 'NOT_FOUND');
             const unknownPost = await api(port, 'POST', '/api/v1/player/nope', {body: {}});
             assert.strictEqual(unknownPost.status, 404);
+        } finally {
+            started.server.close();
+        }
+    });
+
+    await test('rest: clientRequestId idempotency replay/conflict and invalid ids', async () => {
+        const started = await startServer();
+        const port = started.port;
+        try {
+            resetCounts();
+            const first = await api(port, 'POST', '/api/v1/player/seek', {
+                body: {position: 3, clientRequestId: 'rest-idem-1'}
+            });
+            assert.strictEqual(first.status, 200, first.text);
+            assert.deepStrictEqual(first.json.data.echo, {position: 3}, 'clientRequestId must not reach handler');
+            assert.strictEqual(countOf('playback_seek'), 1);
+
+            const replay = await api(port, 'POST', '/api/v1/player/seek', {
+                body: {position: 3, clientRequestId: 'rest-idem-1'}
+            });
+            assert.strictEqual(replay.status, 200);
+            assert.deepStrictEqual(replay.json, first.json);
+            assert.strictEqual(countOf('playback_seek'), 1, 'replay must not re-execute handler');
+
+            const conflict = await api(port, 'POST', '/api/v1/player/seek', {
+                body: {position: 4, clientRequestId: 'rest-idem-1'}
+            });
+            assert.strictEqual(conflict.status, 400);
+            assert.strictEqual(conflict.json.error.code, 'INVALID_ARGUMENT');
+            assert.strictEqual(conflict.json.error.details.reason, 'IDEMPOTENCY_KEY_CONFLICT');
+            assert.strictEqual(countOf('playback_seek'), 1);
+
+            const freshKey = await api(port, 'POST', '/api/v1/player/seek', {
+                body: {position: 4, clientRequestId: 'rest-idem-2'}
+            });
+            assert.strictEqual(freshKey.status, 200);
+            assert.deepStrictEqual(freshKey.json.data.echo, {position: 4});
+            assert.strictEqual(countOf('playback_seek'), 2);
+
+            // 读工具不缓存
+            await api(port, 'GET', '/api/v1/system');
+            await api(port, 'GET', '/api/v1/system');
+            assert.strictEqual(countOf('system_info'), 2);
+
+            // 非法 clientRequestId → 400 INVALID_ARGUMENT
+            for (const bad of ['', 'x'.repeat(129), 123, null]) {
+                const response = await api(port, 'POST', '/api/v1/player/seek', {
+                    body: {position: 5, clientRequestId: bad}
+                });
+                assert.strictEqual(response.status, 400, `bad clientRequestId ${String(bad)}`);
+                assert.strictEqual(response.json.error.code, 'INVALID_ARGUMENT');
+            }
+            assert.strictEqual(countOf('playback_seek'), 2, 'invalid clientRequestId must not execute handler');
         } finally {
             started.server.close();
         }

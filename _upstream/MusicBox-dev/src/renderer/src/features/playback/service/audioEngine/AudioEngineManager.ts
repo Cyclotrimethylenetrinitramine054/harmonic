@@ -300,6 +300,21 @@ class AudioEngineManager {
         return this.currentEngine?.setPlaylist(tracks, startIndex) || false;
     }
 
+    /** 清空当前曲目信息与引擎侧队列（用于移除最后一首后停止播放） */
+    clearCurrentTrack(): void {
+        const engine = this.currentEngine as unknown as {clearCurrentTrack?: () => void} | null;
+        if (!engine) return;
+        try {
+            if (typeof engine.clearCurrentTrack === 'function') {
+                engine.clearCurrentTrack();
+            } else {
+                this.currentEngine?.setPlaylist([], -1);
+            }
+        } catch (error) {
+            console.warn('⚠️ 清理当前曲目失败:', error);
+        }
+    }
+
     async nextTrack(nextIndex: number | null = null): Promise<boolean> {
         return this.currentEngine?.nextTrack(nextIndex) || false;
     }

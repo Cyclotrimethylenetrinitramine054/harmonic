@@ -2,9 +2,9 @@
  * W2 AgentLibraryService 隔离测试（不读写真实 userData / 曲库）。
  *
  * 运行：node _tools/dev/agent-api/test-library.cjs
- * 前置：由 run-tests.cjs 把主进程编译到 temp/agent-api-w5/build（或设置 AGENT_API_BUILD_DIR）。
+ * 前置：由 run-tests.cjs 把主进程编译到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  *
- * 数据：每次运行在 temp/agent-api-w5/library-fixtures/ 下重新生成的合成曲目、
+ * 数据：每次运行在 temp/agent-api-p0-wd/library-fixtures/ 下重新生成的合成曲目、
  * radio.json/vectors.f32/label-overrides.json（fixture 与产物都在 temp，不依赖真实用户数据）；
  * 标签链使用真实的 SimilarityService + LabelOverrideService；其余 deps 为 fake。
  */

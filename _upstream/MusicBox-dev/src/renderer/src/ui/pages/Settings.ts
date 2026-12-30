@@ -250,9 +250,15 @@ class Settings extends Component {
         this.agentApiTokenInput = this.element.querySelector('#agent-api-token');
         this.agentApiCopyTokenBtn = this.element.querySelector('#agent-api-copy-token');
         this.agentApiRotateTokenBtn = this.element.querySelector('#agent-api-rotate-token');
+        this.agentApiAdminTokenInput = this.element.querySelector('#agent-api-admin-token');
+        this.agentApiCopyAdminTokenBtn = this.element.querySelector('#agent-api-copy-admin-token');
+        this.agentApiRotateAdminTokenBtn = this.element.querySelector('#agent-api-rotate-admin-token');
         this.agentApiCopyMcpBtn = this.element.querySelector('#agent-api-copy-mcp');
         this.agentApiCopyRestBtn = this.element.querySelector('#agent-api-copy-rest');
         this.agentApiCopyConfigBtn = this.element.querySelector('#agent-api-copy-config');
+        this.agentApiAuditRefreshBtn = this.element.querySelector('#agent-api-audit-refresh');
+        this.agentApiAuditList = this.element.querySelector('#agent-api-audit-list');
+        this.agentApiAuditPath = this.element.querySelector('#agent-api-audit-path');
 
         // 开发者工具按钮
         this.developerToolsBtn = this.element.querySelector('#developer-tools');
@@ -1150,9 +1156,15 @@ class Settings extends Component {
             tokenInput: this.agentApiTokenInput,
             copyTokenButton: this.agentApiCopyTokenBtn,
             rotateTokenButton: this.agentApiRotateTokenBtn,
+            adminTokenInput: this.agentApiAdminTokenInput,
+            copyAdminTokenButton: this.agentApiCopyAdminTokenBtn,
+            rotateAdminTokenButton: this.agentApiRotateAdminTokenBtn,
             copyMcpButton: this.agentApiCopyMcpBtn,
             copyRestButton: this.agentApiCopyRestBtn,
-            copyConfigButton: this.agentApiCopyConfigBtn
+            copyConfigButton: this.agentApiCopyConfigBtn,
+            auditRefreshButton: this.agentApiAuditRefreshBtn,
+            auditList: this.agentApiAuditList,
+            auditPath: this.agentApiAuditPath
         };
     }
 

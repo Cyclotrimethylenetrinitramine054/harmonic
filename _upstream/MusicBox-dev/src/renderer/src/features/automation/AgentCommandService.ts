@@ -1,37 +1,52 @@
 /**
  * 渲染端 Agent 命令服务：接收主进程经 preload 转发的请求，按 method 分发给现有播放控制层。
  *
- * 约定（docs/33 §5.3）：
- * - 写命令（play/pause/toggle/next/previous/seek/setVolume/setMode/playPlaylist）经单条 FIFO 队列串行执行；
- *   `playback.getState` 直接读当前 store，不排队。
+ * 约定（docs/33 §5.3 + docs/35 P0 A1–A4）：
+ * - 写命令经单条 FIFO 队列串行执行；`playback.getState` / `playback.getOperation` 直接读，不排队。
  * - 状态一律以 `playbackStoreProvider.getState()` 为准，不读主进程缓存。
  * - 只有 AppLifecycleController 完成启动恢复后调用 `notifyReady()`，此前所有请求返回 RENDERER_NOT_READY。
  * - 播放器调用只走现有 PlaybackController / MusicBoxAPI / radioExploreStore，不新造播放逻辑。
+ * - revision：订阅 PlaybackStore，比较忽略 position 的状态签名，从 1 起单调递增。
+ * - operation：playlist_play 的操作记录保存在渲染进程内存（最多 100 条、TTL 2h），可经 playback.getOperation 查询。
  */
 
 import type {PlayMode} from '@api/types/playback';
 import type {Track} from '@api/types/track';
 import {api} from '@api/api';
-import type {RadioReorderOutcome} from '@api/MusicBoxAPI';
+import type {RadioReorderOutcome, RadioReorderWaitResult} from '@api/MusicBoxAPI';
 import {playbackController} from '@/features/playback/PlaybackController';
 import {playbackStoreProvider} from '@/features/playback/service/PlaybackStoreProvider';
 import type {PlaybackState} from '@/features/playback/PlaybackStore';
+import {
+    findQueueIndexByReference,
+    findQueueIndexByTrack
+} from '@/features/playback/domain/queueOperations';
 import {getRadioExplore, setRadioExplore} from '@/features/radio/radioExploreStore';
 import {
     AGENT_PLAY_MODES,
+    DEFAULT_AGENT_QUEUE_LIMIT,
+    DEFAULT_AGENT_UPCOMING_LIMIT,
+    MAX_AGENT_QUEUE_LIMIT,
+    MAX_AGENT_UPCOMING_LIMIT,
     buildAgentPlaybackState,
     isAgentPlayMode
 } from './playbackStateMapper';
 import type {AgentPlaybackState} from './playbackStateMapper';
 
-export type {AgentPlaybackState, AgentTrackSummary} from './playbackStateMapper';
+export type {AgentPlaybackState, AgentTrackSummary, AgentUpcomingMode} from './playbackStateMapper';
 
 /** 电台重排等待上限（与 docs/33 §3.2 约定一致） */
 const RADIO_REORDER_TIMEOUT_MS = 10000;
+/** 电台重排首次等待超时后，后台继续等待的上限（A4） */
+const RADIO_REORDER_BACKGROUND_TIMEOUT_MS = 60000;
 /** 播放/暂停后等待 store 反映期望状态的上限；超时不报错，返回读取到的实际状态 */
 const STATE_SETTLE_TIMEOUT_MS = 800;
 /** next/previous 因 _trackSwitchLock 返回 false 时的重试间隔 */
 const TRACK_STEP_RETRY_DELAY_MS = 300;
+/** operation 记录 TTL（至少 1h；这里取 2h） */
+const OPERATION_TTL_MS = 2 * 60 * 60 * 1000;
+/** operation 记录最多保留条数 */
+const OPERATION_MAX = 100;
 
 const WRITE_METHODS = new Set<string>([
     'playback.play',
@@ -42,7 +57,11 @@ const WRITE_METHODS = new Set<string>([
     'playback.seek',
     'playback.setVolume',
     'playback.setMode',
-    'playback.playPlaylist'
+    'playback.playPlaylist',
+    'playback.playTrack',
+    'playback.insertNext',
+    'playback.jumpTo',
+    'playback.removeFromQueue'
 ]);
 
 export interface AgentRadioInfo {
@@ -60,9 +79,33 @@ export interface AgentCommandErrorPayload {
     details?: unknown;
 }
 
+export type PlaylistQueueMode = 'replace' | 'append' | 'insertNext';
+export type OperationStatus = 'pending' | 'completed' | 'failed';
+
+/** A4：playlist_play 的渲染进程内存操作记录 */
+export interface PlaylistOperationRecord {
+    operationId: string;
+    method: 'playlist_play';
+    queueMode: PlaylistQueueMode;
+    status: OperationStatus;
+    startedAt: number;
+    finishedAt?: number;
+    state?: AgentPlaybackState;
+    radio?: AgentRadioInfo;
+    warnings?: string[];
+    error?: AgentCommandErrorPayload;
+}
+
 type AgentBridgeRespondPayload =
     | { id: string; ok: true; result: unknown }
     | { id: string; ok: false; error: AgentCommandErrorPayload };
+
+interface RadioAttempt {
+    timedOut: boolean;
+    beforeRevision: number;
+    radio: AgentRadioInfo | null;
+    state?: AgentPlaybackState;
+}
 
 class AgentCommandError extends Error {
     readonly code: string;
@@ -82,6 +125,13 @@ export class AgentCommandService {
     private unsubscribe: (() => void) | null = null;
     private writeChain: Promise<void> = Promise.resolve();
 
+    private revision = 1;
+    private storeUnsubscribe: (() => void) | null = null;
+    private lastRevisionSignature: string | null = null;
+    private lastPlaylistRef: Track[] | null = null;
+
+    private readonly operations = new Map<string, PlaylistOperationRecord>();
+
     start(): void {
         if (this.started) return;
         const bridge = this.getBridge();
@@ -90,6 +140,7 @@ export class AgentCommandService {
             return;
         }
         this.started = true;
+        this.initRevisionTracking();
         this.unsubscribe = bridge.onRequest((request) => {
             void this.handleRequest(request);
         });
@@ -105,6 +156,16 @@ export class AgentCommandService {
             }
             this.unsubscribe = null;
         }
+        if (this.storeUnsubscribe) {
+            try {
+                this.storeUnsubscribe();
+            } catch (error) {
+                console.warn('⚠️ AgentCommandService: 取消状态订阅失败:', error);
+            }
+            this.storeUnsubscribe = null;
+        }
+        this.lastRevisionSignature = null;
+        this.lastPlaylistRef = null;
         this.started = false;
         this.ready = false;
     }
@@ -141,6 +202,12 @@ export class AgentCommandService {
             if (method === 'playback.getState') {
                 const params = this.asObject(request.params);
                 const result = this.commandGetState(params);
+                this.respond({id, ok: true, result});
+                return;
+            }
+            if (method === 'playback.getOperation') {
+                const params = this.asObject(request.params);
+                const result = this.commandGetOperation(params);
                 this.respond({id, ok: true, result});
                 return;
             }
@@ -193,8 +260,76 @@ export class AgentCommandService {
                 return await this.commandSetMode(params);
             case 'playback.playPlaylist':
                 return await this.commandPlayPlaylist(params);
+            case 'playback.playTrack':
+                return await this.commandPlayTrack(params);
+            case 'playback.insertNext':
+                return await this.commandInsertNext(params);
+            case 'playback.jumpTo':
+                return await this.commandJumpTo(params);
+            case 'playback.removeFromQueue':
+                return await this.commandRemoveFromQueue(params);
             default:
                 throw new AgentCommandError('NOT_FOUND', `未知的渲染端命令: ${method}`);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // revision（A2）：订阅 PlaybackStore，忽略 position 的状态签名比较
+    // ---------------------------------------------------------------------
+
+    private initRevisionTracking(): void {
+        if (this.storeUnsubscribe) return;
+        const state = playbackStoreProvider.getState();
+        this.lastRevisionSignature = this.buildRevisionSignature(state);
+        this.lastPlaylistRef = state.playlist ?? null;
+        if (this.revision < 1) this.revision = 1;
+        this.storeUnsubscribe = playbackStoreProvider.getStore().subscribe((nextState, change) => {
+            // 播放位置的 200ms tick / seek 位置更新不递增 revision
+            if (change.type === 'positionChanged') return;
+            this.updateRevision(nextState);
+        });
+    }
+
+    private getTrackSignatureKey(track: Track | null | undefined): string {
+        if (!track) return '';
+        const raw = track as Track & {path?: unknown; fileId?: unknown};
+        const filePath = typeof raw.filePath === 'string' && raw.filePath
+            ? raw.filePath
+            : (typeof raw.path === 'string' ? raw.path : '');
+        return [
+            String(raw.fileId ?? ''),
+            filePath,
+            String(raw.title ?? ''),
+            String(raw.artist ?? ''),
+            String(raw.album ?? ''),
+            String(raw.duration ?? '')
+        ].join('\u0001');
+    }
+
+    private buildRevisionSignature(state: Readonly<PlaybackState>): string {
+        const playlist = Array.isArray(state.playlist) ? state.playlist : [];
+        const first = playlist.length > 0 ? this.getTrackSignatureKey(playlist[0]) : '';
+        const last = playlist.length > 0 ? this.getTrackSignatureKey(playlist[playlist.length - 1]) : '';
+        return [
+            state.isPlaying === true ? '1' : '0',
+            this.getTrackSignatureKey(state.currentTrack),
+            String(state.currentIndex),
+            String(playlist.length),
+            first,
+            last,
+            String(state.playMode),
+            String(state.volume),
+            String(state.duration)
+        ].join('\u0002');
+    }
+
+    private updateRevision(state: Readonly<PlaybackState>): void {
+        const signature = this.buildRevisionSignature(state);
+        const playlistRef = state.playlist ?? null;
+        if (signature !== this.lastRevisionSignature || playlistRef !== this.lastPlaylistRef) {
+            this.lastRevisionSignature = signature;
+            this.lastPlaylistRef = playlistRef;
+            this.revision += 1;
         }
     }
 
@@ -206,22 +341,59 @@ export class AgentCommandService {
         if (params.includeQueue !== undefined && typeof params.includeQueue !== 'boolean') {
             throw new AgentCommandError('INVALID_ARGUMENT', 'includeQueue 必须是布尔值');
         }
-        let queueLimit: number | undefined;
+        let queueLimit = DEFAULT_AGENT_QUEUE_LIMIT;
         if (params.queueLimit !== undefined) {
             if (
                 typeof params.queueLimit !== 'number'
                 || !Number.isInteger(params.queueLimit)
                 || params.queueLimit < 1
+                || params.queueLimit > MAX_AGENT_QUEUE_LIMIT
             ) {
-                throw new AgentCommandError('INVALID_ARGUMENT', 'queueLimit 必须是 ≥1 的整数');
+                throw new AgentCommandError('INVALID_ARGUMENT', `queueLimit 必须是 1..${MAX_AGENT_QUEUE_LIMIT} 的整数`);
             }
             queueLimit = params.queueLimit;
         }
-        return this.snapshot({includeQueue: params.includeQueue === true, queueLimit});
+        let upcomingLimit = DEFAULT_AGENT_UPCOMING_LIMIT;
+        if (params.upcomingLimit !== undefined) {
+            if (
+                typeof params.upcomingLimit !== 'number'
+                || !Number.isInteger(params.upcomingLimit)
+                || params.upcomingLimit < 0
+                || params.upcomingLimit > MAX_AGENT_UPCOMING_LIMIT
+            ) {
+                throw new AgentCommandError('INVALID_ARGUMENT', `upcomingLimit 必须是 0..${MAX_AGENT_UPCOMING_LIMIT} 的整数`);
+            }
+            upcomingLimit = params.upcomingLimit;
+        }
+        return this.snapshot({
+            includeQueue: params.includeQueue === true,
+            queueLimit,
+            upcomingLimit
+        });
     }
 
-    private snapshot(options: {includeQueue?: boolean; queueLimit?: number} = {}): AgentPlaybackState {
-        return buildAgentPlaybackState(playbackStoreProvider.getState(), options);
+    private commandGetOperation(params: Record<string, unknown>): PlaylistOperationRecord {
+        const operationId = params.operationId;
+        if (typeof operationId !== 'string' || !operationId) {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'operationId 必须是非空字符串');
+        }
+        this.pruneOperations();
+        const record = this.operations.get(operationId);
+        if (!record) {
+            throw new AgentCommandError('NOT_FOUND', 'Operation not found or expired', {operationId});
+        }
+        return this.cloneOperation(record);
+    }
+
+    private snapshot(options: {
+        includeQueue?: boolean;
+        queueLimit?: number;
+        upcomingLimit?: number;
+    } = {}): AgentPlaybackState {
+        return buildAgentPlaybackState(playbackStoreProvider.getState(), {
+            ...options,
+            revision: this.revision
+        });
     }
 
     private countPlayableQueuePaths(): number {
@@ -344,7 +516,7 @@ export class AgentCommandService {
     }
 
     // ---------------------------------------------------------------------
-    // 写命令：模式与队列
+    // 写命令：模式
     // ---------------------------------------------------------------------
 
     private async commandSetMode(params: Record<string, unknown>): Promise<{state: AgentPlaybackState; radio?: AgentRadioInfo}> {
@@ -384,18 +556,248 @@ export class AgentCommandService {
         return {state: this.snapshot(), radio};
     }
 
-    private async commandPlayPlaylist(
-        params: Record<string, unknown>
-    ): Promise<{state: AgentPlaybackState; radio?: AgentRadioInfo; warnings?: string[]}> {
-        const rawTracks = params.tracks;
-        if (!Array.isArray(rawTracks)) {
-            throw new AgentCommandError('INVALID_ARGUMENT', 'tracks 必须是曲目数组');
-        }
-        if (rawTracks.length === 0) {
-            throw new AgentCommandError('QUEUE_EMPTY', '播放列表为空，无法播放', {step: 'validate'});
-        }
-        const tracks: Track[] = rawTracks.map((item, index) => this.normalizePlaylistTrack(item, index));
+    // ---------------------------------------------------------------------
+    // 写命令：队列操作（A1）
+    // ---------------------------------------------------------------------
 
+    private async commandInsertNext(params: Record<string, unknown>): Promise<AgentPlaybackState> {
+        const tracks = this.requirePlaylistTracks(params.tracks);
+        const ok = await api.insertTracksAfterCurrent(tracks);
+        if (!ok) {
+            throw new AgentCommandError('PLAYBACK_FAILED', '插入下一首播放队列失败', {
+                step: 'insertNext',
+                state: this.snapshot()
+            });
+        }
+        await this.tick();
+        return this.snapshot();
+    }
+
+    private async commandPlayTrack(params: Record<string, unknown>): Promise<AgentPlaybackState> {
+        const rawQueueMode = params.queueMode === undefined ? 'insertNext' : params.queueMode;
+        if (rawQueueMode !== 'insertNext' && rawQueueMode !== 'replace') {
+            throw new AgentCommandError('INVALID_ARGUMENT', "queueMode 必须是 'insertNext' 或 'replace'", {
+                queueMode: rawQueueMode
+            });
+        }
+        const queueMode = rawQueueMode;
+        const track = this.normalizePlaylistTrack(params.track, 'track');
+
+        if (queueMode === 'replace') {
+            const setOk = await playbackController.setPlaylist([track], 0);
+            if (!setOk) {
+                throw new AgentCommandError('PLAYBACK_FAILED', '设置播放队列失败', {
+                    step: 'setPlaylist',
+                    state: this.snapshot()
+                });
+            }
+            const loadOk = await playbackController.loadTrack(track.filePath);
+            if (!loadOk) {
+                throw new AgentCommandError('PLAYBACK_FAILED', '加载曲目失败', {
+                    step: 'loadTrack',
+                    filePath: track.filePath,
+                    state: this.snapshot()
+                });
+            }
+            const playOk = await playbackController.play();
+            if (!playOk) {
+                throw new AgentCommandError('PLAYBACK_FAILED', '开始播放失败', {
+                    step: 'play',
+                    state: this.snapshot()
+                });
+            }
+            await this.waitForState((state) => state.isPlaying === true, STATE_SETTLE_TIMEOUT_MS);
+            await this.tick();
+            return this.snapshot();
+        }
+
+        // insertNext（默认）：已在队列中则跳到该位置播放；否则插到当前曲之后并跳到它
+        const before = playbackStoreProvider.getState();
+        const playlist = before.playlist ?? [];
+        const existingIndex = findQueueIndexByTrack(playlist, track);
+        let targetIndex: number;
+
+        if (existingIndex >= 0) {
+            targetIndex = existingIndex;
+        } else {
+            const insertOk = await api.insertTracksAfterCurrent([track]);
+            if (!insertOk) {
+                throw new AgentCommandError('PLAYBACK_FAILED', '插入队列失败', {
+                    step: 'insertNext',
+                    state: this.snapshot()
+                });
+            }
+            targetIndex = playlist.length === 0
+                ? 0
+                : (before.currentIndex >= 0 ? Math.min(before.currentIndex + 1, playlist.length) : 0);
+        }
+
+        const selectOk = await api.selectQueueIndexAndLoad(targetIndex, true);
+        if (!selectOk) {
+            throw new AgentCommandError('PLAYBACK_FAILED', '切换并播放曲目失败', {
+                step: 'selectTrack',
+                index: targetIndex,
+                state: this.snapshot()
+            });
+        }
+        await this.waitForState((state) => state.isPlaying === true, STATE_SETTLE_TIMEOUT_MS);
+        await this.tick();
+        return this.snapshot();
+    }
+
+    private async commandJumpTo(params: Record<string, unknown>): Promise<AgentPlaybackState> {
+        const index = this.resolveQueueTargetIndex(params.target);
+        const ok = await api.selectQueueIndexAndLoad(index, true);
+        if (!ok) {
+            throw new AgentCommandError('PLAYBACK_FAILED', '跳转并播放曲目失败', {
+                step: 'selectTrack',
+                target: params.target,
+                index,
+                state: this.snapshot()
+            });
+        }
+        await this.waitForState((state) => state.isPlaying === true, STATE_SETTLE_TIMEOUT_MS);
+        await this.tick();
+        return this.snapshot();
+    }
+
+    private async commandRemoveFromQueue(params: Record<string, unknown>): Promise<AgentPlaybackState> {
+        const index = this.resolveQueueTargetIndex(params.target);
+        const before = playbackStoreProvider.getState();
+        const wasPlaying = before.isPlaying === true;
+        const removingCurrent = before.currentIndex === index;
+        const queueLengthAfter = (before.playlist?.length ?? 0) - 1;
+
+        const ok = await api.removeQueueIndex(index);
+        if (!ok) {
+            throw new AgentCommandError('PLAYBACK_FAILED', '移除队列曲目失败', {
+                step: 'removeFromQueue',
+                target: params.target,
+                index,
+                state: this.snapshot()
+            });
+        }
+        if (removingCurrent && wasPlaying && queueLengthAfter > 0) {
+            await this.waitForState((state) => state.isPlaying === true, STATE_SETTLE_TIMEOUT_MS);
+        }
+        await this.tick();
+        return this.snapshot();
+    }
+
+    private resolveQueueTargetIndex(target: unknown): number {
+        const playlist = playbackStoreProvider.getState().playlist ?? [];
+        if (typeof target === 'number') {
+            if (!Number.isInteger(target) || target < 0 || target >= playlist.length) {
+                throw new AgentCommandError('INVALID_ARGUMENT', `target 必须是 0..${playlist.length - 1} 之间的整数队列下标`, {
+                    target,
+                    queueLength: playlist.length
+                });
+            }
+            return target;
+        }
+        if (typeof target === 'string') {
+            const index = findQueueIndexByReference(playlist, target);
+            if (index < 0) {
+                throw new AgentCommandError('TRACK_NOT_FOUND', '队列中未找到指定曲目', {target});
+            }
+            return index;
+        }
+        throw new AgentCommandError('INVALID_ARGUMENT', 'target 必须是队列下标（number）或曲目引用（string）', {target});
+    }
+
+    // ---------------------------------------------------------------------
+    // 写命令：playPlaylist + queueMode + operation（A1/A3/A4）
+    // ---------------------------------------------------------------------
+
+    private generateOperationId(): string {
+        return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+
+    private async commandPlayPlaylist(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const rawOperationId = params.operationId;
+        let operationId: string;
+        if (rawOperationId === undefined || rawOperationId === null || rawOperationId === '') {
+            operationId = this.generateOperationId();
+        } else if (typeof rawOperationId === 'string') {
+            operationId = rawOperationId;
+        } else {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'operationId 必须是非空字符串');
+        }
+
+        const rawQueueMode = params.queueMode === undefined ? 'replace' : params.queueMode;
+        if (rawQueueMode !== 'replace' && rawQueueMode !== 'append' && rawQueueMode !== 'insertNext') {
+            throw new AgentCommandError('INVALID_ARGUMENT', "queueMode 必须是 'replace' / 'append' / 'insertNext' 之一", {
+                queueMode: rawQueueMode
+            });
+        }
+        const queueMode: PlaylistQueueMode = rawQueueMode;
+
+        const record: PlaylistOperationRecord = {
+            operationId,
+            method: 'playlist_play',
+            queueMode,
+            status: 'pending',
+            startedAt: Date.now()
+        };
+        this.registerOperation(record);
+
+        try {
+            const result = await this.executePlayPlaylist(params, queueMode, operationId, record);
+            if (!record.state) {
+                record.state = this.snapshot();
+            }
+            record.status = 'completed';
+            record.finishedAt = Date.now();
+            return result;
+        } catch (error) {
+            let commandError = error instanceof AgentCommandError
+                ? error
+                : new AgentCommandError('INTERNAL', error instanceof Error ? error.message : String(error));
+            commandError = this.attachOperationId(commandError, operationId);
+
+            if (record.status === 'pending' && record.error) {
+                // 电台重排等待超时：记录保持 pending + error TIMEOUT，后台等待已启动
+                throw commandError;
+            }
+
+            record.status = 'failed';
+            record.finishedAt = Date.now();
+            record.state = this.snapshot();
+            record.error = {
+                code: commandError.code,
+                message: commandError.message,
+                ...(commandError.details !== undefined ? {details: commandError.details} : {})
+            };
+            throw commandError;
+        }
+    }
+
+    private async executePlayPlaylist(
+        params: Record<string, unknown>,
+        queueMode: PlaylistQueueMode,
+        operationId: string,
+        record: PlaylistOperationRecord
+    ): Promise<Record<string, unknown>> {
+        if (queueMode === 'append' || queueMode === 'insertNext') {
+            // 防御性忽略 mode/startIndex/explore/persistExplore
+            const tracks = this.requirePlaylistTracks(params.tracks);
+            const ok = queueMode === 'append'
+                ? await api.appendToQueue(tracks)
+                : await api.insertTracksAfterCurrent(tracks);
+            if (!ok) {
+                throw new AgentCommandError(
+                    'PLAYBACK_FAILED',
+                    queueMode === 'append' ? '追加播放队列失败' : '插入下一首播放队列失败',
+                    {step: queueMode === 'append' ? 'appendToQueue' : 'insertNext', state: this.snapshot()}
+                );
+            }
+            await this.tick();
+            const state = this.snapshot();
+            record.state = state;
+            return {state, queueMode, operationId};
+        }
+
+        const tracks = this.requirePlaylistTracks(params.tracks);
         const rawStartIndex = params.startIndex === undefined ? 0 : params.startIndex;
         if (
             typeof rawStartIndex !== 'number'
@@ -409,7 +811,6 @@ export class AgentCommandService {
             });
         }
         const startIndex = rawStartIndex;
-
         const mode = params.mode === undefined ? 'sequence' : this.requireMode(params.mode);
 
         let explore: number | undefined;
@@ -424,10 +825,18 @@ export class AgentCommandService {
             }
             explore = params.explore;
         }
+        let persistExplore = false;
+        if (params.persistExplore !== undefined) {
+            if (typeof params.persistExplore !== 'boolean') {
+                throw new AgentCommandError('INVALID_ARGUMENT', 'persistExplore 必须是布尔值');
+            }
+            persistExplore = params.persistExplore;
+        }
 
         // 1. 先切模式：电台走「先 sequence 再 radio」，避免旧电台重排/防抖干扰
         if (mode === 'radio') {
-            if (explore !== undefined) {
+            if (explore !== undefined && persistExplore) {
+                // 仅显式 persistExplore=true 才写全局设置（localStorage / 设置页滑杆）
                 setRadioExplore(explore);
             }
             const sequenceOk = playbackController.setPlayMode('sequence');
@@ -480,20 +889,162 @@ export class AgentCommandService {
         await this.tick();
 
         if (mode !== 'radio') {
-            return {state: this.snapshot()};
+            const state = this.snapshot();
+            record.state = state;
+            return {state, queueMode: 'replace', operationId};
         }
 
         // 3. 显式进入电台模式并等待重排落定
-        const radio = await this.enterRadioAndWait();
-        await this.tick();
-        const result: {state: AgentPlaybackState; radio?: AgentRadioInfo; warnings?: string[]} = {
-            state: this.snapshot(),
-            radio
+        const effectiveExplore = explore !== undefined ? explore : getRadioExplore();
+        const requestExploreOverride = explore !== undefined && !persistExplore ? explore : undefined;
+        const attempt = await this.attemptRadioReorder({
+            exploreOverride: requestExploreOverride,
+            exploreForReport: effectiveExplore
+        });
+
+        if (attempt.timedOut) {
+            const stateAtTimeout = attempt.state ?? this.snapshot();
+            const message = `相似电台重排超时（${RADIO_REORDER_TIMEOUT_MS}ms）`;
+            const details = {
+                phase: 'radio-reorder',
+                timeoutMs: RADIO_REORDER_TIMEOUT_MS,
+                explore: effectiveExplore,
+                state: stateAtTimeout,
+                operationId
+            };
+            // 记录保持 pending + error TIMEOUT，后台等待最终更新为 completed / failed
+            record.status = 'pending';
+            record.state = stateAtTimeout;
+            record.error = {code: 'TIMEOUT', message, details};
+            void this.waitForTimedOutRadioOperation(operationId, attempt.beforeRevision, effectiveExplore);
+            throw new AgentCommandError('TIMEOUT', message, details);
+        }
+
+        const radio = attempt.radio ?? {
+            applied: false,
+            explore: effectiveExplore,
+            poolCount: this.countPlayableQueuePaths(),
+            chainCount: 0,
+            reason: 'not-triggered'
         };
+        await this.tick();
+        const state = this.snapshot();
+        record.state = state;
+        record.radio = radio;
+        const result: Record<string, unknown> = {state, queueMode: 'replace', operationId, radio};
         if (!radio.applied) {
-            result.warnings = [this.describeRadioWarning(radio.reason)];
+            const warnings = [this.describeRadioWarning(radio.reason)];
+            record.warnings = warnings;
+            result.warnings = warnings;
+        } else {
+            delete record.warnings;
         }
         return result;
+    }
+
+    private async waitForTimedOutRadioOperation(
+        operationId: string,
+        beforeRevision: number,
+        effectiveExplore: number
+    ): Promise<void> {
+        try {
+            const wait: RadioReorderWaitResult = await api.waitForRadioReorder(
+                RADIO_REORDER_BACKGROUND_TIMEOUT_MS,
+                beforeRevision
+            );
+            const record = this.operations.get(operationId);
+            if (!record || record.status !== 'pending') return;
+
+            if (wait.completed) {
+                const radio = this.buildRadioInfo(wait.outcome, effectiveExplore);
+                record.status = 'completed';
+                record.finishedAt = Date.now();
+                record.state = this.snapshot();
+                record.radio = radio;
+                if (!radio.applied) {
+                    record.warnings = [this.describeRadioWarning(radio.reason)];
+                } else {
+                    delete record.warnings;
+                }
+                delete record.error;
+            } else {
+                record.status = 'failed';
+                record.finishedAt = Date.now();
+                record.state = this.snapshot();
+                record.error = {
+                    code: 'TIMEOUT',
+                    message: `相似电台重排后台等待超时（${RADIO_REORDER_BACKGROUND_TIMEOUT_MS}ms）`,
+                    details: {
+                        phase: 'radio-reorder',
+                        timeoutMs: RADIO_REORDER_BACKGROUND_TIMEOUT_MS,
+                        explore: effectiveExplore,
+                        operationId
+                    }
+                };
+            }
+        } catch (error) {
+            const record = this.operations.get(operationId);
+            if (!record || record.status !== 'pending') return;
+            record.status = 'failed';
+            record.finishedAt = Date.now();
+            record.state = this.snapshot();
+            record.error = {
+                code: 'INTERNAL',
+                message: error instanceof Error ? error.message : String(error),
+                details: {operationId}
+            };
+        }
+    }
+
+    private attachOperationId(error: AgentCommandError, operationId: string): AgentCommandError {
+        if (error.details && typeof error.details === 'object' && !Array.isArray(error.details)) {
+            return new AgentCommandError(error.code, error.message, {
+                ...(error.details as Record<string, unknown>),
+                operationId
+            });
+        }
+        return error;
+    }
+
+    // operation 记录管理：最多 100 条、非 pending 记录 TTL 2h；超量先清非 pending 的最旧项
+    private pruneOperations(): void {
+        const now = Date.now();
+        for (const [id, record] of Array.from(this.operations.entries())) {
+            if (record.status === 'pending') continue;
+            const referenceTime = record.finishedAt ?? record.startedAt;
+            if (now - referenceTime > OPERATION_TTL_MS) {
+                this.operations.delete(id);
+            }
+        }
+    }
+
+    private registerOperation(record: PlaylistOperationRecord): void {
+        this.pruneOperations();
+        if (this.operations.has(record.operationId)) {
+            this.operations.delete(record.operationId);
+        }
+        if (this.operations.size >= OPERATION_MAX) {
+            for (const [id, existing] of Array.from(this.operations.entries())) {
+                if (this.operations.size < OPERATION_MAX) break;
+                if (existing.status !== 'pending') {
+                    this.operations.delete(id);
+                }
+            }
+            while (this.operations.size >= OPERATION_MAX) {
+                const oldestId = this.operations.keys().next().value as string | undefined;
+                if (oldestId === undefined) break;
+                this.operations.delete(oldestId);
+            }
+        }
+        this.operations.set(record.operationId, record);
+    }
+
+    private cloneOperation(record: PlaylistOperationRecord): PlaylistOperationRecord {
+        try {
+            return JSON.parse(JSON.stringify(record)) as PlaylistOperationRecord;
+        } catch {
+            return {...record};
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -501,18 +1052,28 @@ export class AgentCommandService {
     // ---------------------------------------------------------------------
 
     /**
-     * 调用 setPlayMode('radio') 触发重排并等待结果。
-     * 超时抛 TIMEOUT（details 带当前 state，不谎报成功）；条件不满足导致未重排返回 applied=false。
+     * 调用 setPlayMode('radio') 触发重排并等待结果（或超时）。
+     * exploreOverride 为请求级探索度（one-shot），不会写全局设置；exploreForReport 用于返回/记录里的 explore 值。
      */
-    private async enterRadioAndWait(): Promise<AgentRadioInfo> {
+    private async attemptRadioReorder(options: {
+        exploreOverride?: number;
+        exploreForReport?: number;
+    } = {}): Promise<RadioAttempt> {
+        const exploreForReport = options.exploreForReport ?? getRadioExplore();
+
         // 若上一轮电台重排仍在进行（例如 UI 触发的），先等它收尾；此时模式已是 sequence，
         // 旧重排会自行放弃。否则新的 setPlayMode('radio') 会复用旧 in-flight 而不会启动新重排。
         if (api.isRadioReorderInFlight()) {
             await api.waitForRadioReorder(Math.min(2000, RADIO_REORDER_TIMEOUT_MS));
         }
         const beforeRevision = api.getRadioReorderRevision();
+        const hasExploreOverride = typeof options.exploreOverride === 'number';
+        if (hasExploreOverride) {
+            api.setNextRadioExploreOverride(options.exploreOverride as number);
+        }
         const ok = playbackController.setPlayMode('radio');
         if (!ok) {
+            if (hasExploreOverride) api.setNextRadioExploreOverride(null);
             throw new AgentCommandError('PLAYBACK_FAILED', '切换到电台模式失败', {
                 step: 'setMode',
                 mode: 'radio',
@@ -522,31 +1083,53 @@ export class AgentCommandService {
 
         const triggered = api.getRadioReorderRevision() !== beforeRevision;
         if (!triggered) {
-            // setPlayMode 没有启动新的重排（例如已有重排在途被复用时 revision 不变）
+            if (hasExploreOverride) api.setNextRadioExploreOverride(null);
             return {
-                applied: false,
-                explore: getRadioExplore(),
-                poolCount: this.countPlayableQueuePaths(),
-                chainCount: 0,
-                reason: 'not-triggered'
+                timedOut: false,
+                beforeRevision,
+                radio: {
+                    applied: false,
+                    explore: exploreForReport,
+                    poolCount: this.countPlayableQueuePaths(),
+                    chainCount: 0,
+                    reason: 'not-triggered'
+                }
             };
         }
 
         const wait = await api.waitForRadioReorder(RADIO_REORDER_TIMEOUT_MS, beforeRevision);
         if (!wait.completed) {
+            return {
+                timedOut: true,
+                beforeRevision,
+                radio: null,
+                state: this.snapshot()
+            };
+        }
+
+        return {
+            timedOut: false,
+            beforeRevision,
+            radio: this.buildRadioInfo(wait.outcome, exploreForReport)
+        };
+    }
+
+    /** setMode 用：触发并等待重排；超时抛 TIMEOUT（无 operation） */
+    private async enterRadioAndWait(): Promise<AgentRadioInfo> {
+        const attempt = await this.attemptRadioReorder({exploreForReport: getRadioExplore()});
+        if (attempt.timedOut) {
             throw new AgentCommandError('TIMEOUT', `相似电台重排超时（${RADIO_REORDER_TIMEOUT_MS}ms）`, {
                 phase: 'radio-reorder',
                 timeoutMs: RADIO_REORDER_TIMEOUT_MS,
                 explore: getRadioExplore(),
-                state: this.snapshot()
+                state: attempt.state ?? this.snapshot()
             });
         }
-
-        return this.buildRadioInfo(wait.outcome);
+        return attempt.radio as AgentRadioInfo;
     }
 
-    private buildRadioInfo(outcome: RadioReorderOutcome | null): AgentRadioInfo {
-        const explore = getRadioExplore();
+    private buildRadioInfo(outcome: RadioReorderOutcome | null, exploreValue: number = getRadioExplore()): AgentRadioInfo {
+        const explore = exploreValue;
         if (!outcome) {
             return {
                 applied: false,
@@ -623,16 +1206,26 @@ export class AgentCommandService {
         return value;
     }
 
-    private normalizePlaylistTrack(item: unknown, index: number): Track {
+    private requirePlaylistTracks(value: unknown): Track[] {
+        if (!Array.isArray(value)) {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'tracks 必须是曲目数组');
+        }
+        if (value.length === 0) {
+            throw new AgentCommandError('QUEUE_EMPTY', '播放列表为空，无法播放', {step: 'validate'});
+        }
+        return value.map((item, index) => this.normalizePlaylistTrack(item, `tracks[${index}]`));
+    }
+
+    private normalizePlaylistTrack(item: unknown, label: string): Track {
         if (!item || typeof item !== 'object' || Array.isArray(item)) {
-            throw new AgentCommandError('INVALID_ARGUMENT', `tracks[${index}] 必须是曲目对象`);
+            throw new AgentCommandError('INVALID_ARGUMENT', `${label} 必须是曲目对象`);
         }
         const raw = item as Record<string, unknown>;
         const filePath = typeof raw.filePath === 'string' && raw.filePath.trim()
             ? raw.filePath
             : (typeof raw.path === 'string' && raw.path.trim() ? raw.path : '');
         if (!filePath) {
-            throw new AgentCommandError('INVALID_ARGUMENT', `tracks[${index}].filePath 必须是非空字符串`);
+            throw new AgentCommandError('INVALID_ARGUMENT', `${label}.filePath 必须是非空字符串`);
         }
         return {
             ...raw,

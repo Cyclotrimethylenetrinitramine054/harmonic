@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * 假工具实现：给 ToolRegistry 注册全部 19 个工具，返回固定假数据或按参数触发业务错误。
- * 供 test-protocol.cjs 与 test-mcp-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
+ * 假工具实现（P0：24 个工具 = 原 19 + 5 个播放队列/操作查询工具）。
+ * 给 ToolRegistry 注册全部 24 个工具的假 handler，返回固定假数据或按参数触发业务错误；
+ * 供 test-protocol.cjs、test-mcp-client.mjs、test-dsh-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
  */
 
 const EXPECTED_TOOL_NAMES = [
@@ -24,10 +25,28 @@ const EXPECTED_TOOL_NAMES = [
     'playback_previous',
     'playback_seek',
     'playback_set_volume',
-    'playback_set_mode'
+    'playback_set_mode',
+    'playback_play_track',
+    'playback_insert_next',
+    'playback_jump_to',
+    'playback_remove_from_queue',
+    'playback_get_operation'
 ];
 
-const APP_VERSION = '0.2.16-w5test';
+const ADMIN_ONLY_TOOL_NAMES = ['library_add_tracks', 'library_add_folder', 'analysis_run'];
+const CONTROL_TOOL_NAMES = EXPECTED_TOOL_NAMES.filter(name => !ADMIN_ONLY_TOOL_NAMES.includes(name));
+
+const APP_VERSION = '0.2.16-p0test';
+
+const callCounts = new Map();
+
+function countOf(name) {
+    return callCounts.get(name) ?? 0;
+}
+
+function resetCounts() {
+    callCounts.clear();
+}
 
 function buildFakeHandlers(ToolError) {
     return {
@@ -55,32 +74,56 @@ function buildFakeHandlers(ToolError) {
             return {echo: args};
         },
         library_add_tracks: args => ({added: [], existing: [], failed: [], outsideRegisteredFolders: [], analysis: {started: false, reason: 'no_new_tracks'}, echo: args}),
-        library_add_folder: args => ({addedCount: 0, totalCountAfter: 0, registered: true, analysis: {started: false, reason: 'no_new_tracks'}, echo: args}),
+        library_add_folder: args => ({folderPath: args.path, addedCount: 0, totalCountAfter: 0, registered: true, analysis: {started: false, reason: 'no_new_tracks'}, echo: args}),
         analysis_status: args => ({running: false, echo: args}),
         analysis_run: args => ({started: true, echo: args}),
         playlist_play: args => {
             if (Array.isArray(args.tracks) && args.tracks[0] === 'fail') {
                 throw new ToolError('TRACK_NOT_FOUND', 'track not found', {unresolved: ['fail']});
             }
-            return {state: 'playing', echo: args};
+            const queueMode = args.queueMode ?? 'replace';
+            if (queueMode === 'replace') {
+                return {state: 'playing', queueMode: 'replace', operationId: 'op-fake-1', echo: args};
+            }
+            return {state: 'playing', queueMode, echo: args};
         },
-        playback_get_state: args => ({state: 'playing', echo: args}),
-        playback_play: () => ({state: 'playing'}),
-        playback_pause: () => ({state: 'paused'}),
-        playback_toggle: () => ({state: 'toggled'}),
-        playback_next: () => ({state: 'next'}),
-        playback_previous: () => ({state: 'previous'}),
+        playback_get_state: args => ({isPlaying: false, queueLength: 0, state: 'playing', echo: args}),
+        playback_play: args => ({state: 'playing', echo: args}),
+        playback_pause: args => ({state: 'paused', echo: args}),
+        playback_toggle: args => ({state: 'toggled', echo: args}),
+        playback_next: args => ({state: 'next', echo: args}),
+        playback_previous: args => ({state: 'previous', echo: args}),
         playback_seek: args => ({state: 'seek', echo: args}),
         playback_set_volume: args => ({state: 'volume', echo: args}),
-        playback_set_mode: args => ({state: 'mode', echo: args})
+        playback_set_mode: args => ({state: 'mode', echo: args}),
+        playback_play_track: args => ({isPlaying: true, queueLength: 1, queueMode: args.queueMode ?? 'insertNext', echo: args}),
+        playback_insert_next: args => ({inserted: args.track ? 1 : (args.tracks?.length ?? 0), echo: args}),
+        playback_jump_to: args => ({isPlaying: true, echo: args}),
+        playback_remove_from_queue: args => ({isPlaying: false, echo: args}),
+        playback_get_operation: args => ({operationId: args.operationId, status: 'completed', method: 'playback.playPlaylist', echo: args})
     };
 }
 
 function registerFakeTools(registry, ToolError) {
     const handlers = buildFakeHandlers(ToolError);
     for (const definition of registry.list()) {
-        registry.register(definition.name, handlers[definition.name]);
+        const handler = handlers[definition.name];
+        if (typeof handler !== 'function') {
+            throw new Error(`Fake handler missing for tool: ${definition.name}`);
+        }
+        registry.register(definition.name, args => {
+            callCounts.set(definition.name, countOf(definition.name) + 1);
+            return handler(args);
+        });
     }
 }
 
-module.exports = {EXPECTED_TOOL_NAMES, APP_VERSION, registerFakeTools};
+module.exports = {
+    EXPECTED_TOOL_NAMES,
+    ADMIN_ONLY_TOOL_NAMES,
+    CONTROL_TOOL_NAMES,
+    APP_VERSION,
+    registerFakeTools,
+    countOf,
+    resetCounts
+};

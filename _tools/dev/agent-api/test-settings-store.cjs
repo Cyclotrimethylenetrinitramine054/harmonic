@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * Agent 配置层测试：AgentSettingsStore / AgentDiscovery / AgentAuth（纯 Node，无 Electron）。
- * 每次运行在 <repo>/temp/agent-api-w5/tmp-settings/ 下的隔离目录读写，不触碰真实 userData。
+ * Agent 配置层测试（P0 v2 双令牌）：AgentSettingsStore / AgentDiscovery / AgentAuth（纯 Node，无 Electron）。
+ * 每次运行在 <repo>/temp/agent-api-p0-wd/tmp-settings/ 下的隔离目录读写，不触碰真实 userData。
  * 运行：node _tools/dev/agent-api/test-settings-store.cjs（需先编译主进程）
  */
 
@@ -14,6 +14,10 @@ const {WORK_DIR, agentModule} = require(path.join(__dirname, '_paths.cjs'));
 const {AgentSettingsStore, AGENT_API_DEFAULT_PORT} = agentModule('AgentSettingsStore');
 const {AgentDiscovery, AGENT_API_INFO_FILE} = agentModule('AgentDiscovery');
 const {AgentAuth, LOOPBACK_HOST} = agentModule('AgentAuth');
+
+const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const CONTROL = 'c'.repeat(43);
+const ADMIN = 'a'.repeat(43);
 
 let passed = 0;
 let failed = 0;
@@ -42,42 +46,55 @@ function fakeReq(headers) {
     return {headers};
 }
 
+function bearer(token) {
+    return {
+        host: `${LOOPBACK_HOST}:39821`,
+        authorization: `Bearer ${token}`
+    };
+}
+
 (async () => {
-    await test('settings: first load generates defaults and persists atomically', () => {
+    await test('settings: first load generates v2 defaults with two distinct tokens and persists atomically', () => {
         const dir = freshDir();
         const store = new AgentSettingsStore(dir);
         const record = store.load();
-        assert.strictEqual(record.version, 1);
+        assert.strictEqual(record.version, 2);
         assert.strictEqual(record.enabled, true);
         assert.strictEqual(record.port, AGENT_API_DEFAULT_PORT);
         assert.strictEqual(record.port, 39821);
-        assert.match(record.token, /^[A-Za-z0-9_-]{43}$/);
+        assert.ok(record.tokens && typeof record.tokens === 'object');
+        assert.match(record.tokens.control, TOKEN_RE);
+        assert.match(record.tokens.admin, TOKEN_RE);
+        assert.notStrictEqual(record.tokens.control, record.tokens.admin);
+        assert.strictEqual(typeof record.token, 'undefined', 'v2 record must not expose legacy token field');
         assert.ok(!Number.isNaN(Date.parse(record.createdAt)));
         assert.strictEqual(record.createdAt, record.updatedAt);
         assert.ok(fs.existsSync(store.filePath));
         const onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
         assert.deepStrictEqual(onDisk, record);
-        // 二次 load 返回同一个 token
+        // 二次 load 返回同一对令牌
         const again = new AgentSettingsStore(dir).load();
-        assert.strictEqual(again.token, record.token);
+        assert.deepStrictEqual(again.tokens, record.tokens);
         assert.strictEqual(again.createdAt, record.createdAt);
         // 没有残留 tmp 文件
         const leftovers = fs.readdirSync(dir).filter(name => name.endsWith('.tmp'));
         assert.deepStrictEqual(leftovers, []);
     });
 
-    await test('settings: update persists enabled/port and validates range', () => {
+    await test('settings: update persists enabled/port, keeps both tokens, validates range', () => {
         const dir = freshDir();
         const store = new AgentSettingsStore(dir);
         const initial = store.load();
         const updated = store.update({port: 40999});
         assert.strictEqual(updated.port, 40999);
-        assert.strictEqual(updated.token, initial.token);
+        assert.deepStrictEqual(updated.tokens, initial.tokens);
         assert.strictEqual(updated.createdAt, initial.createdAt);
         const disabled = store.update({enabled: false});
         assert.strictEqual(disabled.enabled, false);
         assert.strictEqual(disabled.port, 40999);
+        assert.deepStrictEqual(disabled.tokens, initial.tokens);
         const onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.strictEqual(onDisk.version, 2);
         assert.strictEqual(onDisk.enabled, false);
         assert.strictEqual(onDisk.port, 40999);
         for (const bad of [80, 1023, 65536, 1.5, NaN, '40000']) {
@@ -88,35 +105,89 @@ function fakeReq(headers) {
         assert.throws(() => store.update({enabled: 'yes'}));
     });
 
-    await test('settings: rotateToken changes token and persists', () => {
+    await test('settings: rotateToken(scope) rotates only the requested token and persists', () => {
         const dir = freshDir();
         const store = new AgentSettingsStore(dir);
         const before = store.load();
-        const after = store.rotateToken();
-        assert.notStrictEqual(after.token, before.token);
-        assert.match(after.token, /^[A-Za-z0-9_-]{43}$/);
-        assert.strictEqual(after.createdAt, before.createdAt);
-        const onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
-        assert.strictEqual(onDisk.token, after.token);
+        const afterControl = store.rotateToken('control');
+        assert.notStrictEqual(afterControl.tokens.control, before.tokens.control);
+        assert.strictEqual(afterControl.tokens.admin, before.tokens.admin);
+        assert.match(afterControl.tokens.control, TOKEN_RE);
+        assert.strictEqual(afterControl.createdAt, before.createdAt);
+        let onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.deepStrictEqual(onDisk.tokens, afterControl.tokens);
+
+        const afterAdmin = store.rotateToken('admin');
+        assert.notStrictEqual(afterAdmin.tokens.admin, before.tokens.admin);
+        assert.strictEqual(afterAdmin.tokens.control, afterControl.tokens.control);
+        assert.match(afterAdmin.tokens.admin, TOKEN_RE);
+        assert.notStrictEqual(afterAdmin.tokens.control, afterAdmin.tokens.admin);
+        onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.deepStrictEqual(onDisk, afterAdmin);
+
+        for (const bad of ['root', '', undefined, null, 1, {}, []]) {
+            let error = null;
+            try {
+                store.rotateToken(bad);
+            } catch (captured) {
+                error = captured;
+            }
+            assert.ok(error instanceof TypeError, `rotateToken(${String(bad)}) should throw TypeError`);
+        }
+        assert.deepStrictEqual(new AgentSettingsStore(dir).load().tokens, afterAdmin.tokens);
     });
 
-    await test('settings: corrupt JSON is backed up to .bak and falls back to defaults', () => {
+    await test('settings: v1 record migrates to v2 (old token kept as admin, new distinct control generated)', () => {
+        const dir = freshDir();
+        const oldToken = 'A'.repeat(43);
+        const v1 = {
+            version: 1,
+            enabled: false,
+            port: 39998,
+            token: oldToken,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-02T00:00:00.000Z'
+        };
+        fs.writeFileSync(path.join(dir, 'agent-api-settings.json'), JSON.stringify(v1), 'utf8');
+        const store = new AgentSettingsStore(dir);
+        const migrated = store.load();
+        assert.strictEqual(migrated.version, 2);
+        assert.strictEqual(migrated.enabled, false);
+        assert.strictEqual(migrated.port, 39998);
+        assert.strictEqual(migrated.tokens.admin, oldToken);
+        assert.match(migrated.tokens.control, TOKEN_RE);
+        assert.notStrictEqual(migrated.tokens.control, oldToken);
+        assert.strictEqual(migrated.createdAt, v1.createdAt);
+        assert.strictEqual(typeof migrated.token, 'undefined');
+        const persisted = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.strictEqual(persisted.version, 2);
+        assert.deepStrictEqual(persisted.tokens, migrated.tokens);
+        assert.strictEqual(persisted.token, undefined);
+        // 再次加载保持迁移结果，不再生成新令牌
+        const again = new AgentSettingsStore(dir).load();
+        assert.deepStrictEqual(again.tokens, migrated.tokens);
+        assert.ok(!fs.existsSync(`${store.filePath}.bak`), 'valid v1 migration must not create .bak');
+    });
+
+    await test('settings: corrupt JSON is backed up to .bak and falls back to v2 defaults', () => {
         const dir = freshDir();
         const store = new AgentSettingsStore(dir);
         fs.writeFileSync(store.filePath, '{not-json', 'utf8');
         const recovered = store.load();
-        assert.strictEqual(recovered.version, 1);
+        assert.strictEqual(recovered.version, 2);
         assert.strictEqual(recovered.enabled, true);
         assert.strictEqual(recovered.port, 39821);
-        assert.match(recovered.token, /^[A-Za-z0-9_-]{43}$/);
+        assert.match(recovered.tokens.control, TOKEN_RE);
+        assert.match(recovered.tokens.admin, TOKEN_RE);
+        assert.notStrictEqual(recovered.tokens.control, recovered.tokens.admin);
         assert.strictEqual(fs.readFileSync(`${store.filePath}.bak`, 'utf8'), '{not-json');
         assert.deepStrictEqual(JSON.parse(fs.readFileSync(store.filePath, 'utf8')), recovered);
     });
 
-    await test('settings: invalid fields are backed up to .bak and regenerated', () => {
+    await test('settings: invalid v1/v2 fields are backed up to .bak and regenerated', () => {
         const dir = freshDir();
         const store = new AgentSettingsStore(dir);
-        const badRecord = {
+        const badV1 = {
             version: 1,
             enabled: 'yes',
             port: 80,
@@ -124,12 +195,37 @@ function fakeReq(headers) {
             createdAt: 'x',
             updatedAt: 'x'
         };
-        fs.writeFileSync(store.filePath, JSON.stringify(badRecord), 'utf8');
+        fs.writeFileSync(store.filePath, JSON.stringify(badV1), 'utf8');
         const recovered = store.load();
+        assert.strictEqual(recovered.version, 2);
         assert.strictEqual(recovered.enabled, true);
         assert.strictEqual(recovered.port, 39821);
-        assert.notStrictEqual(recovered.token, 'short');
+        assert.notStrictEqual(recovered.tokens.admin, 'short');
         assert.strictEqual(JSON.parse(fs.readFileSync(`${store.filePath}.bak`, 'utf8')).port, 80);
+
+        // v2 字段非法：两枚令牌相同 / 令牌过短 / enabled 非布尔 → 备份并回退默认
+        for (const badTokens of [
+            {control: 'same'.repeat(11), admin: 'same'.repeat(11)},
+            {control: 'short', admin: 'b'.repeat(43)},
+            {control: 'c'.repeat(43), admin: ''}
+        ]) {
+            const badDir = freshDir();
+            const badStore = new AgentSettingsStore(badDir);
+            const badV2 = {
+                version: 2,
+                enabled: 'yes',
+                port: 39821,
+                tokens: badTokens,
+                createdAt: '2026-01-01T00:00:00.000Z',
+                updatedAt: '2026-01-01T00:00:00.000Z'
+            };
+            fs.writeFileSync(badStore.filePath, JSON.stringify(badV2), 'utf8');
+            const fallback = badStore.load();
+            assert.strictEqual(fallback.version, 2);
+            assert.strictEqual(fallback.enabled, true);
+            assert.notDeepStrictEqual(fallback.tokens, badTokens);
+            assert.ok(fs.existsSync(`${badStore.filePath}.bak`));
+        }
     });
 
     await test('discovery: atomic write / read / fields and no token', () => {
@@ -172,44 +268,76 @@ function fakeReq(headers) {
         assert.ok(fs.existsSync(discovery.filePath));
     });
 
-    await test('auth: missing/wrong token -> 401 with WWW-Authenticate', () => {
-        const token = 'a'.repeat(43);
-        const auth = new AgentAuth(token);
+    await test('auth: missing/wrong/malformed token -> 401 with WWW-Authenticate, no scope leaked', () => {
+        const auth = new AgentAuth({control: CONTROL, admin: ADMIN});
         const expected = {host: `${LOOPBACK_HOST}:39821`};
-        for (const headers of [expected, {...expected, authorization: 'Bearer nope'}, {...expected, authorization: `Basic ${token}`}]) {
+        for (const headers of [
+            expected,
+            {...expected, authorization: 'Bearer nope'},
+            {...expected, authorization: `Basic ${ADMIN}`},
+            {...expected, authorization: 'Bearer'},
+            {...expected, authorization: `Bearer ${ADMIN} extra`}
+        ]) {
             const result = auth.verify(fakeReq(headers), 39821);
             assert.strictEqual(result.ok, false);
             assert.strictEqual(result.status, 401);
             assert.strictEqual(result.code, 'UNAUTHORIZED');
+            assert.strictEqual(result.scope, undefined);
             assert.strictEqual(result.headers['WWW-Authenticate'], 'Bearer');
         }
-        const ok = auth.verify(fakeReq({...expected, authorization: `Bearer ${token}`}), 39821);
-        assert.deepStrictEqual(ok, {ok: true});
+        const wrong = auth.verify(fakeReq(bearer('x'.repeat(43))), 39821);
+        assert.strictEqual(wrong.status, 401);
+        assert.strictEqual(wrong.scope, undefined);
+        assert.strictEqual(wrong.message, 'Unauthorized');
+    });
+
+    await test('auth: dual tokens resolve scopes; legacy single token = admin; identical tokens -> admin', () => {
+        const auth = new AgentAuth({control: CONTROL, admin: ADMIN});
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(ADMIN)), 39821), {ok: true, scope: 'admin'});
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(CONTROL)), 39821), {ok: true, scope: 'control'});
+        assert.strictEqual(auth.verify(fakeReq(bearer(ADMIN + 'x')), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer('')), 39821).status, 401);
+
+        const legacy = new AgentAuth(ADMIN);
+        assert.deepStrictEqual(legacy.verify(fakeReq(bearer(ADMIN)), 39821), {ok: true, scope: 'admin'});
+        assert.strictEqual(legacy.verify(fakeReq(bearer(CONTROL)), 39821).status, 401);
+
+        const same = 's'.repeat(43);
+        const bothSame = new AgentAuth({control: same, admin: same});
+        assert.strictEqual(bothSame.verify(fakeReq(bearer(same)), 39821).scope, 'admin');
     });
 
     await test('auth: origin header -> 403; wrong host -> 403', () => {
-        const token = 'b'.repeat(43);
-        const auth = new AgentAuth(token);
-        const base = {host: `127.0.0.1:39821`, authorization: `Bearer ${token}`};
+        const auth = new AgentAuth({control: CONTROL, admin: ADMIN});
+        const base = {host: '127.0.0.1:39821', authorization: `Bearer ${ADMIN}`};
         const withOrigin = {...base, origin: 'http://127.0.0.1:39821'};
         const originResult = auth.verify(fakeReq(withOrigin), 39821);
         assert.strictEqual(originResult.status, 403);
         assert.strictEqual(originResult.code, 'FORBIDDEN');
+        assert.strictEqual(originResult.scope, undefined);
         for (const host of ['evil.example:39821', '127.0.0.1:39822', 'localhost:39821', undefined]) {
             const result = auth.verify(fakeReq({...base, host}), 39821);
             assert.strictEqual(result.status, 403, `host ${String(host)} should be forbidden`);
         }
+        // 服务未就绪（端口 0）按 FORBIDDEN 处理
+        assert.strictEqual(auth.verify(fakeReq(base), 0).status, 403);
     });
 
-    await test('auth: setToken invalidates old token immediately', () => {
-        const oldToken = 'c'.repeat(43);
-        const newToken = 'd'.repeat(43);
-        const auth = new AgentAuth(oldToken);
-        const headers = {host: '127.0.0.1:39821'};
-        assert.strictEqual(auth.verify(fakeReq({...headers, authorization: `Bearer ${oldToken}`}), 39821).ok, true);
-        auth.setToken(newToken);
-        assert.strictEqual(auth.verify(fakeReq({...headers, authorization: `Bearer ${oldToken}`}), 39821).status, 401);
-        assert.strictEqual(auth.verify(fakeReq({...headers, authorization: `Bearer ${newToken}`}), 39821).ok, true);
+    await test('auth: setTokens updates both and invalidates old tokens; legacy setToken keeps single-token admin', () => {
+        const auth = new AgentAuth({control: CONTROL, admin: ADMIN});
+        const newControl = 'n'.repeat(43);
+        const newAdmin = 'm'.repeat(43);
+        auth.setTokens({control: newControl, admin: newAdmin});
+        assert.strictEqual(auth.verify(fakeReq(bearer(CONTROL)), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer(ADMIN)), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer(newControl)), 39821).scope, 'control');
+        assert.strictEqual(auth.verify(fakeReq(bearer(newAdmin)), 39821).scope, 'admin');
+
+        const legacyToken = 'l'.repeat(43);
+        auth.setToken(legacyToken);
+        assert.strictEqual(auth.verify(fakeReq(bearer(newControl)), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer(newAdmin)), 39821).status, 401);
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(legacyToken)), 39821), {ok: true, scope: 'admin'});
     });
 
     fs.rmSync(tmpRoot, {recursive: true, force: true});

@@ -1300,14 +1300,27 @@
 
                         <div class="settings-item agent-api-token-item">
                             <div class="item-info">
-                                <label class="item-label">访问令牌</label>
-                                <p class="item-description">Agent 请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>，请勿分享给他人；轮换后旧令牌立即失效</p>
+                                <label class="item-label">控制令牌</label>
+                                <p class="item-description">供日常 Agent 使用：查询曲库、控制播放等控制操作；不能添加曲目/音乐目录或触发分析。请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>，请勿分享；轮换后旧令牌立即失效</p>
                             </div>
                             <div class="item-control">
                                 <input type="text" id="agent-api-token" class="settings-select agent-api-token-input"
-                                       readonly spellcheck="false" autocomplete="off" aria-label="Agent / MCP 访问令牌">
-                                <button class="settings-button secondary" id="agent-api-copy-token" type="button">复制令牌</button>
-                                <button class="settings-button secondary" id="agent-api-rotate-token" type="button">轮换令牌</button>
+                                       readonly spellcheck="false" autocomplete="off" aria-label="Agent / MCP 控制令牌">
+                                <button class="settings-button secondary" id="agent-api-copy-token" type="button">复制控制令牌</button>
+                                <button class="settings-button secondary" id="agent-api-rotate-token" type="button">轮换控制令牌</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-item agent-api-token-item">
+                            <div class="item-info">
+                                <label class="item-label">管理令牌</label>
+                                <p class="item-description">权限更高：可添加曲目/音乐目录、触发分析等管理操作，仅在需要管理曲库时交给 Agent 使用；请勿放进日常 Agent 配置，轮换后旧令牌立即失效</p>
+                            </div>
+                            <div class="item-control">
+                                <input type="text" id="agent-api-admin-token" class="settings-select agent-api-token-input"
+                                       readonly spellcheck="false" autocomplete="off" aria-label="Agent / MCP 管理令牌">
+                                <button class="settings-button secondary" id="agent-api-copy-admin-token" type="button">复制管理令牌</button>
+                                <button class="settings-button secondary" id="agent-api-rotate-admin-token" type="button">轮换管理令牌</button>
                             </div>
                         </div>
 
@@ -1325,10 +1338,26 @@
                         <div class="settings-item">
                             <div class="item-info">
                                 <label class="item-label">MCP 配置 JSON</label>
-                                <p class="item-description">复制通用 MCP 客户端配置（含 url 与 Authorization 请求头）</p>
+                                <p class="item-description">复制通用 MCP 客户端配置（含 url 与控制令牌的 Authorization 请求头），适合日常 Agent 使用</p>
                             </div>
                             <div class="item-control">
                                 <button class="settings-button secondary" id="agent-api-copy-config" type="button">复制配置 JSON</button>
+                            </div>
+                        </div>
+
+                        <!-- 最近操作审计（主进程 agent-audit.jsonl，最近 10 条，新在前） -->
+                        <div class="settings-item agent-api-audit-item">
+                            <div class="agent-api-audit-header">
+                                <div class="item-info">
+                                    <label class="item-label">最近操作</label>
+                                    <p class="item-description">Agent 最近的工具调用（最多 10 条，新在前）；审计文件：<span id="agent-api-audit-path" class="agent-api-audit-path">读取中…</span></p>
+                                </div>
+                                <div class="item-control agent-api-audit-control">
+                                    <button class="settings-button secondary" id="agent-api-audit-refresh" type="button">刷新</button>
+                                </div>
+                            </div>
+                            <div class="agent-api-audit-list" id="agent-api-audit-list" aria-live="polite">
+                                <div class="agent-api-audit-empty">暂无操作记录</div>
                             </div>
                         </div>
 

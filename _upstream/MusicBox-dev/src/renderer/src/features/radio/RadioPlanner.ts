@@ -48,6 +48,11 @@ interface RadioBridge {
 
 const HISTORY_LIMIT = 20;
 const DEFAULT_EXPLORE = 0.35;
+
+function clampExplore(value: unknown, fallback: number): number {
+    return Math.min(1, Math.max(0, typeof value === 'number' && Number.isFinite(value) ? value : fallback));
+}
+
 function resolveBridge(): RadioBridge | null {
     const api = (window as unknown as {electronAPI?: {radio?: RadioBridge}}).electronAPI;
     return api?.radio ?? null;
@@ -73,7 +78,7 @@ export class RadioPlanner {
     }
 
     setExplore(value: number): void {
-        const clamped = Math.min(1, Math.max(0, Number.isFinite(value) ? value : DEFAULT_EXPLORE));
+        const clamped = clampExplore(value, DEFAULT_EXPLORE);
         if (clamped === this.explore) return;
         this.explore = clamped;
         // 探索度变了，缓存的下一首不再代表当前策略
@@ -121,10 +126,22 @@ export class RadioPlanner {
      * 生成整条电台播放计划（不重复的相似度顺序）。
      * 用一次 IPC 拿到完整链路，渲染端直接替换播放列表，队列面板即可显示真实顺序。
      */
-    async buildPlaylist(seedPath: string, limit?: number, pool?: string[]): Promise<RadioPick[]> {
+    /**
+     * `exploreOverride` 仅作用于这一次生成（请求级探索度，不读写全局 radio-explore 设置）；
+     * 省略时沿用全局 explore。
+     */
+    async buildPlaylist(
+        seedPath: string,
+        limit?: number,
+        pool?: string[],
+        exploreOverride?: number | null
+    ): Promise<RadioPick[]> {
         if (!this.bridge || !this.bridge.playlist || !seedPath) return [];
         try {
-            return await this.bridge.playlist(seedPath, limit, this.explore, pool);
+            const explore = typeof exploreOverride === 'number' && Number.isFinite(exploreOverride)
+                ? clampExplore(exploreOverride, this.explore)
+                : this.explore;
+            return await this.bridge.playlist(seedPath, limit, explore, pool);
         } catch (error) {
             console.warn('⚠️ 相似电台播放计划生成失败:', error);
             return [];

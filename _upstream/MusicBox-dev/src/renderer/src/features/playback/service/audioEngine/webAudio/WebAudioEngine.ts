@@ -311,6 +311,12 @@ class WebAudioEngine {
         }
     }
 
+    /** 清空当前曲目（媒体源 + 当前曲目信息），并把引擎侧播放列表/索引置空 */
+    clearCurrentTrack(): void {
+        this.clearCurrentAudioBuffer();
+        this.setPlaylist([], -1);
+    }
+
     // 清理下一首歌曲的缓冲区
     clearNextTrackBuffer(): void {
         this.preloadCoordinator?.clear();

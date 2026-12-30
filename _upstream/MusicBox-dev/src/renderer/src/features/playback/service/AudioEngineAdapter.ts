@@ -28,6 +28,7 @@ export interface AudioEngineManagerBridge {
     getDuration(): number;
     getCurrentTrack(): unknown;
     setPlaylist(tracks: unknown[], startIndex?: number): boolean;
+    clearCurrentTrack?(): void;
     nextTrack(nextIndex?: number | null): Promise<boolean>;
     previousTrack(prevIndex?: number | null): Promise<boolean>;
     getEqualizer(): unknown;

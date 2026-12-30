@@ -2,6 +2,11 @@ import {EventEmitter} from '@utils/index.js';
 import {audioGateway} from '@/infrastructure/electron/AudioGateway';
 import {cacheManager} from "@/shared/cache";
 import {PlaybackQueue} from '@/features/playback/domain';
+import {
+    computeAppendedQueue,
+    computeInsertTracksAfterCurrent,
+    computeQueueAfterRemoval
+} from '@/features/playback/domain/queueOperations';
 import {AudioEngineAdapter} from '@/features/playback/service/AudioEngineAdapter';
 import type {AudioEngineManagerBridge, AudioEngineType} from '@/features/playback/service/AudioEngineAdapter';
 import {PlaybackPersistence} from '@/features/playback/service/PlaybackPersistence';
@@ -91,6 +96,8 @@ export class MusicBoxAPI extends EventEmitter {
     private radioReorderInFlight: Promise<void> | null = null;
     private radioReorderRevision = 0;
     private lastRadioReorderOutcome: RadioReorderOutcome | null = null;
+    /** 仅对下一次电台重排生效的探索度（请求级，不读写全局 radio-explore 设置） */
+    private nextRadioExploreOverride: number | null = null;
 
     constructor() {
         super();
@@ -741,6 +748,232 @@ export class MusicBoxAPI extends EventEmitter {
         }
     }
 
+    private async setEnginePlaylistPreserving(tracks: Track[], startIndex: number): Promise<boolean> {
+        if (this.audioEngine) {
+            return this.audioEngine.setPlaylist(tracks, startIndex);
+        }
+        await audioGateway.setPlaylist(tracks);
+        return true;
+    }
+
+    /**
+     * 追加曲目到队列末尾：不改变 currentTrack/currentIndex/isPlaying/mode/position，不清历史；
+     * 空队列时队列变为 tracks、currentIndex=-1、不播放。
+     */
+    async appendToQueue(tracks: Track[]): Promise<boolean> {
+        try {
+            if (!Array.isArray(tracks) || tracks.length === 0) return false;
+            const result = computeAppendedQueue(this.playlist, this.currentIndex, tracks);
+            const applied = await this.setEnginePlaylistPreserving(result.playlist, result.currentIndex);
+            if (!applied) return false;
+
+            this.playlist = result.playlist;
+            this.currentIndex = result.currentIndex;
+            this.emit('playlistChanged', result.playlist);
+            if (result.indexChanged) {
+                this.emit('trackIndexChanged', this.currentIndex);
+            }
+            this.saveCurrentPlaybackState();
+            return true;
+        } catch (error) {
+            console.error('❌ API: 追加播放队列失败:', error);
+            return false;
+        }
+    }
+
+    /**
+     * 把曲目插到 currentIndex 之后（currentIndex==-1 且队列非空时插到 0；空队列→tracks、index=-1、不播放）。
+     * 不改变当前曲目/播放状态/历史，保留 currentIndex。
+     */
+    async insertTracksAfterCurrent(tracks: Track[]): Promise<boolean> {
+        try {
+            if (!Array.isArray(tracks) || tracks.length === 0) return false;
+            const result = computeInsertTracksAfterCurrent(this.playlist, this.currentIndex, tracks);
+            const applied = await this.setEnginePlaylistPreserving(result.playlist, result.currentIndex);
+            if (!applied) return false;
+
+            this.playlist = result.playlist;
+            this.currentIndex = result.currentIndex;
+            this.emit('playlistChanged', result.playlist);
+            if (result.indexChanged) {
+                this.emit('trackIndexChanged', this.currentIndex);
+            }
+            this.saveCurrentPlaybackState();
+            return true;
+        } catch (error) {
+            console.error('❌ API: 插入下一首播放队列失败:', error);
+            return false;
+        }
+    }
+
+    /**
+     * 选中队列中的某个下标并加载该曲（队列顺序不变）；autoplay=true 时加载后立即播放。
+     * 不清空播放历史；电台模式下 loadTrack 仍按既有逻辑延迟重排。
+     */
+    async selectQueueIndexAndLoad(index: number, autoplay = true): Promise<boolean> {
+        try {
+            const playlist = this.playlist;
+            if (!Number.isInteger(index) || index < 0 || index >= playlist.length) return false;
+            const filePath = this.getTrackFilePath(playlist[index]);
+            if (!filePath) return false;
+
+            const previousIndex = this.currentIndex;
+            this.currentIndex = index;
+            if (this.audioEngine) {
+                this.audioEngine.currentIndex = index;
+            }
+            // 先把目标索引同步给 store（即使 previousIndex === index 也发，防止 store 因历史竞态落后）：
+            // loadTrack 内部会 emit libraryTrackDurationUpdated，其监听器
+            // （LibraryAppController.updatePlaybackPlaylistTrack）会读 store 当前索引并调用
+            // setPlaylist(nextPlaylist, 该索引)。若 store 仍是旧索引，会把 API/引擎索引重置回旧值。
+            this.emit('trackIndexChanged', index);
+
+            const loadOk = await this.loadTrack(filePath);
+            if (!loadOk) {
+                // 加载失败：把 API/引擎/store 的索引一并回滚到原值
+                this.currentIndex = previousIndex;
+                if (this.audioEngine) {
+                    this.audioEngine.currentIndex = previousIndex;
+                }
+                if (previousIndex !== index) {
+                    this.emit('trackIndexChanged', previousIndex);
+                }
+                return false;
+            }
+
+            // loadTrack 期间可能有监听器按旧快照重新 setPlaylist：返回后重新钉住目标索引
+            this.ensureQueueIndex(index);
+            if (!autoplay) {
+                this.saveCurrentPlaybackState();
+                return true;
+            }
+            const playOk = await this.play();
+            if (!playOk) {
+                this.ensureQueueIndex(index);
+                return false;
+            }
+            this.ensureQueueIndex(index);
+            this.saveCurrentPlaybackState();
+            return true;
+        } catch (error) {
+            console.error('❌ API: 切换队列曲目失败:', error);
+            return false;
+        }
+    }
+
+    /** 把 API 与引擎索引钉回目标值，并在不一致时通知 store（防止监听器把索引改回旧值） */
+    private ensureQueueIndex(index: number): void {
+        const engineIndex = this.audioEngine ? this.audioEngine.currentIndex : index;
+        if (this.currentIndex !== index || engineIndex !== index) {
+            this.currentIndex = index;
+            if (this.audioEngine) {
+                this.audioEngine.currentIndex = index;
+            }
+            this.emit('trackIndexChanged', index);
+        }
+    }
+
+    /**
+     * 删除队列中的某个下标：
+     * - 非当前项：当前曲目与播放状态不变，只调整队列/索引；
+     * - 当前项：由替代曲目接替（队尾则取新队尾），之前正在播放则继续播放；
+     *   若队列清空则停止并清空播放状态与引擎。
+     */
+    async removeQueueIndex(index: number): Promise<boolean> {
+        try {
+            const playlist = this.playlist;
+            if (!Number.isInteger(index) || index < 0 || index >= playlist.length) return false;
+
+            const previousIndex = this.currentIndex;
+            const wasPlaying = this.isPlaying;
+            const result = computeQueueAfterRemoval(playlist, previousIndex, index);
+
+            if (!result.removedCurrent) {
+                const applied = await this.setEnginePlaylistPreserving(result.nextPlaylist, result.nextIndex);
+                if (!applied) return false;
+                // 删除非当前项会让历史里的下标可能失效，直接清空历史避免“上一首”跳错
+                this.queue.clearHistory();
+                this.playlist = result.nextPlaylist;
+                this.currentIndex = result.nextIndex;
+                this.emit('playlistChanged', result.nextPlaylist);
+                if (result.nextIndex !== previousIndex) {
+                    this.emit('trackIndexChanged', result.nextIndex);
+                }
+                this.saveCurrentPlaybackState();
+                return true;
+            }
+
+            // 删除当前项
+            this.queue.clearHistory();
+            if (result.nextPlaylist.length === 0) {
+                return await this.clearQueueAndStop();
+            }
+
+            const applied = await this.setEnginePlaylistPreserving(result.nextPlaylist, result.nextIndex);
+            if (!applied) return false;
+            this.playlist = result.nextPlaylist;
+            this.currentIndex = result.nextIndex;
+            this.emit('playlistChanged', result.nextPlaylist);
+            this.emit('trackIndexChanged', result.nextIndex);
+            if (wasPlaying) {
+                await this.stop();
+            }
+
+            const replacementPath = this.getTrackFilePath(result.nextPlaylist[result.nextIndex]);
+            if (!replacementPath) return false;
+            const loadOk = await this.loadTrack(replacementPath);
+            if (!loadOk) return false;
+            this.ensureQueueIndex(result.nextIndex);
+            if (wasPlaying) {
+                const playOk = await this.play();
+                if (!playOk) {
+                    this.ensureQueueIndex(result.nextIndex);
+                    return false;
+                }
+            }
+            this.ensureQueueIndex(result.nextIndex);
+            this.saveCurrentPlaybackState();
+            return true;
+        } catch (error) {
+            console.error('❌ API: 移除队列曲目失败:', error);
+            return false;
+        }
+    }
+
+    /** 停止引擎并清空播放列表/当前曲目/位置/时长（供 removeQueueIndex 移除最后一首时使用） */
+    private async clearQueueAndStop(): Promise<boolean> {
+        try {
+            if (this.audioEngine) {
+                await this.audioEngine.stop();
+                this.audioEngine.clearCurrentTrack?.();
+                this.audioEngine.setPlaylist([], -1);
+            } else {
+                await audioGateway.stop();
+                await audioGateway.setPlaylist([]);
+            }
+
+            this.queue.clearHistory();
+            this.playlist = [];
+            this.currentIndex = -1;
+            this.currentTrack = null;
+            this.isPlaying = false;
+            this.position = 0;
+            this.duration = 0;
+
+            this.emit('playlistChanged', []);
+            this.emit('trackIndexChanged', -1);
+            this.emitTrackChangedOnce(null);
+            this.emit('durationChanged', 0);
+            this.emit('playbackStateChanged', 'stopped');
+            this.publishPositionChanged(0, 'commit');
+            this.saveCurrentPlaybackState();
+            return true;
+        } catch (error) {
+            console.error('❌ API: 清空播放队列失败:', error);
+            return false;
+        }
+    }
+
     async nextTrack(): Promise<boolean> {
         try {
             // 防止快速切换时的竞态条件
@@ -976,15 +1209,25 @@ export class MusicBoxAPI extends EventEmitter {
      * 关键点：不把队列换成全库链路，只重排已有曲目；
      * 没分析过的曲目（没有向量，排不进去）按原顺序补到队尾，一首都不丢。
      */
-    regenerateRadioQueue(seedPathOverride?: string): Promise<void> {
-        return this.startRadioReorder(seedPathOverride);
+    regenerateRadioQueue(seedPathOverride?: string, exploreOverride?: number | null): Promise<void> {
+        return this.startRadioReorder(seedPathOverride, exploreOverride);
+    }
+
+    /**
+     * 设置仅对下一次电台重排生效的探索度（请求级，不调用 setRadioExplore、不写 localStorage）。
+     * 下一次 performRadioReorder（无论是否真正生成链路）会消费并清除它；传 null 可主动清除。
+     */
+    setNextRadioExploreOverride(explore: number | null): void {
+        this.nextRadioExploreOverride = typeof explore === 'number' && Number.isFinite(explore)
+            ? Math.min(1, Math.max(0, explore))
+            : null;
     }
 
     /** 记录 in-flight Promise，供 waitForRadioReorder 与 Agent 桥接等待落定 */
-    private startRadioReorder(seedPathOverride?: string): Promise<void> {
+    private startRadioReorder(seedPathOverride?: string, exploreOverride?: number | null): Promise<void> {
         if (this.radioReorderInFlight) return this.radioReorderInFlight;
         this.radioReorderRevision += 1;
-        const task = this.performRadioReorder(seedPathOverride)
+        const task = this.performRadioReorder(seedPathOverride, exploreOverride)
             .then((outcome) => {
                 this.lastRadioReorderOutcome = outcome;
             })
@@ -997,7 +1240,15 @@ export class MusicBoxAPI extends EventEmitter {
         return task;
     }
 
-    private async performRadioReorder(seedPathOverride?: string): Promise<RadioReorderOutcome> {
+    private async performRadioReorder(
+        seedPathOverride?: string,
+        exploreOverride?: number | null
+    ): Promise<RadioReorderOutcome> {
+        // 请求级探索度：显式参数优先，其次消费 setNextRadioExploreOverride 的一次性覆盖；用后即清
+        const effectiveExploreOverride = typeof exploreOverride === 'number' && Number.isFinite(exploreOverride)
+            ? Math.min(1, Math.max(0, exploreOverride))
+            : this.nextRadioExploreOverride;
+        this.nextRadioExploreOverride = null;
         const queuePathCount = this.playlist
             .map((track) => String(track?.filePath ?? ''))
             .filter((path) => path.length > 0)
@@ -1036,7 +1287,12 @@ export class MusicBoxAPI extends EventEmitter {
         this.radioQueueBuilding = true;
         const startedAt = Date.now();
         try {
-            const picks = await this.radioPlanner.buildPlaylist(seedPath, undefined, queuePaths);
+            const picks = await this.radioPlanner.buildPlaylist(
+                seedPath,
+                undefined,
+                queuePaths,
+                effectiveExploreOverride ?? undefined
+            );
             if (this.playMode !== 'radio') {
                 return {...baseOutcome, reason: 'not-radio'};
             }

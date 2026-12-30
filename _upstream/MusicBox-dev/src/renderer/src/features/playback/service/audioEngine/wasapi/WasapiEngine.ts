@@ -256,6 +256,18 @@ class WasapiEngine {
         }
     }
 
+    /** 清空当前曲目信息与队列（调用方应先 await stop() 停止原生输出） */
+    clearCurrentTrack(): void {
+        this.stopProgressTimer();
+        this.currentTrack = null;
+        this.duration = 0;
+        this.pendingSeekPosition = null;
+        this.isPlaying = false;
+        this.isPaused = false;
+        this.playlist = [];
+        this.currentIndex = -1;
+    }
+
     async seek(position: number): Promise<boolean> {
         try {
             // 如果正在播放或暂停，立即执行seek

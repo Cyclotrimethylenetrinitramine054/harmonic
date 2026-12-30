@@ -1,4 +1,4 @@
-﻿// ===== 设置页 =====
+// ===== 设置页 =====
 // 结构：页面外壳 → 左侧导航（品牌小标签 + 导航）→ 内容区（统一页头 + 扁平分组卡）
 // 行结构（桌面）：标签列 180px / 说明列自适应 / 控件列 260px 右对齐，行高 44–56px
 // 设计语言：1px 细边框 + token 底色；无渐变、无阴影、无悬浮卡片；圆角上限 8px
@@ -1187,4 +1187,100 @@ select.settings-select {
   min-width: 0;
   font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
   font-size: 11px;
+}
+
+// 最近操作审计：等宽小字、最大高度滚动、条目分隔，成功/失败用现有状态色
+.settings-sections-container .settings-item.agent-api-audit-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.settings-sections-container .agent-api-audit-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+
+  .item-info {
+    flex: 1 1 320px;
+    min-width: 0;
+  }
+
+  .item-control {
+    flex: 0 0 auto;
+    width: auto;
+  }
+}
+
+.settings-sections-container .agent-api-audit-path {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+}
+
+.settings-sections-container .agent-api-audit-list {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-body-bg);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.settings-sections-container .agent-api-audit-empty {
+  padding: 10px 12px;
+  color: var(--color-text-secondary);
+}
+
+.settings-sections-container .agent-api-audit-entry {
+  padding: 7px 12px;
+
+  & + .agent-api-audit-entry {
+    border-top: 1px solid var(--color-border);
+  }
+}
+
+.settings-sections-container .agent-api-audit-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+}
+
+.settings-sections-container .agent-api-audit-time,
+.settings-sections-container .agent-api-audit-scope,
+.settings-sections-container .agent-api-audit-duration,
+.settings-sections-container .agent-api-audit-replayed {
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-sections-container .agent-api-audit-tool {
+  font-weight: 600;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.settings-sections-container .agent-api-audit-status {
+  font-weight: 600;
+
+  &.is-ok {
+    color: var(--color-success);
+  }
+
+  &.is-fail {
+    color: var(--color-danger);
+  }
+}
+
+.settings-sections-container .agent-api-audit-summary {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

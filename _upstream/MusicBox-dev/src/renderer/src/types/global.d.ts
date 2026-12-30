@@ -47,6 +47,9 @@ interface ElectronAppAPI {
     openThirdPartyNotices(): Promise<{ success: boolean, error?: string, path?: string }>;
 }
 
+/** 内置 Agent / MCP 令牌权限级别（与主进程 agent/contracts.ts 的 AgentTokenScope 对齐） */
+type AgentTokenScope = 'control' | 'admin';
+
 /** 内置 Agent / MCP 接口设置视图（与主进程 agent/contracts.ts 的 AgentApiSettingsView 对齐） */
 interface AgentApiSettingsView {
     enabled: boolean;
@@ -55,8 +58,31 @@ interface AgentApiSettingsView {
     actualPort: number | null;
     mcpUrl: string | null;
     restBase: string | null;
-    token: string;
+    controlToken: string;
+    adminToken: string;
+    /** 审计日志文件路径（<userData>/agent-audit.jsonl） */
+    auditFile: string;
     error?: string;
+}
+
+/** Agent 操作审计条目（与主进程 agent/contracts.ts 的 AgentAuditEntry 对齐） */
+interface AgentAuditEntry {
+    /** ISO 时间戳 */
+    ts: string;
+    tool: string;
+    scope: AgentTokenScope | 'unknown';
+    readOnly: boolean;
+    ok: boolean;
+    errorCode?: string;
+    durationMs: number;
+    /** 同一 clientRequestId 重放时标记 */
+    replayed?: boolean;
+    /** 脱敏后的参数摘要 */
+    args?: unknown;
+    /** 写操作执行前摘要 */
+    before?: unknown;
+    /** 执行后摘要 */
+    result?: unknown;
 }
 
 /** 主进程 → 渲染进程的 Agent 桥请求 */
@@ -231,7 +257,8 @@ interface ElectronAPI {
     agentApi: {
         getSettings: () => Promise<AgentApiSettingsView>;
         updateSettings: (patch: { enabled?: boolean; port?: number }) => Promise<AgentApiSettingsView>;
-        rotateToken: () => Promise<AgentApiSettingsView>;
+        rotateToken: (scope: AgentTokenScope) => Promise<AgentApiSettingsView>;
+        getAudit: (limit?: number) => Promise<AgentAuditEntry[]>;
     };
 
     // 内置 Agent 接口：主进程 ↔ 主窗口渲染进程的请求/响应桥

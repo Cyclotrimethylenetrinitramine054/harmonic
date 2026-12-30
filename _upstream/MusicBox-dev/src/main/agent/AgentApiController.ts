@@ -1,8 +1,9 @@
 /**
  * Agent API 控制器：组装 ToolRegistry / AgentLibraryService / AgentBridge / AgentApiServer，
- * 提供设置页 IPC（读取/更新/轮换令牌）并管理服务生命周期与发现文件。
+ * 提供设置页 IPC（读取/更新/轮换双令牌/最近审计）并管理服务生命周期与发现文件。
  */
 
+import {randomUUID} from 'crypto';
 import {BaseController, Controller, IpcHandle} from '../decorators/IpcHandler';
 import type {WindowManager} from '../core/WindowManager';
 import type {LibraryCacheManager} from '../services/library/LibraryCacheManager';
@@ -12,20 +13,54 @@ import type {SettingsController} from '../controllers/SettingsController';
 import type {AnalysisController} from '../controllers/AnalysisController';
 import {LOOPBACK_HOST} from './AgentAuth';
 import {AgentApiServer} from './AgentApiServer';
+import {AgentAuditLogger} from './AgentAuditLogger';
 import {AgentBridge} from './AgentBridge';
 import {AgentDiscovery} from './AgentDiscovery';
 import {AgentLibraryService} from './AgentLibraryService';
 import {AGENT_API_DEFAULT_PORT, AgentSettingsStore} from './AgentSettingsStore';
-import {ToolError, ToolRegistry} from './ToolRegistry';
+import {ToolError, ToolRegistry, type ToolCallBeforeInfo} from './ToolRegistry';
 import type {
     AgentApiSettingsRecord,
     AgentApiSettingsView,
+    AgentAuditEntry,
+    AgentTokenScope,
+    AgentBridgeRequestOptions,
     LibraryStats,
     PlaylistPlayInput
 } from './contracts';
 
 const PLAY_MODES = ['sequence', 'shuffle', 'repeat-one', 'radio'] as const;
 type PlayMode = typeof PLAY_MODES[number];
+type QueueMode = 'replace' | 'append' | 'insertNext';
+
+/** 播放类写工具：执行前尽量记录当前播放摘要（审计 before） */
+const PLAYBACK_WRITE_TOOLS: ReadonlySet<string> = new Set([
+    'playlist_play',
+    'playback_play',
+    'playback_pause',
+    'playback_toggle',
+    'playback_next',
+    'playback_previous',
+    'playback_seek',
+    'playback_set_volume',
+    'playback_set_mode',
+    'playback_play_track',
+    'playback_insert_next',
+    'playback_jump_to',
+    'playback_remove_from_queue'
+]);
+
+/** 曲库添加类写工具：执行前记录曲库总数 */
+const LIBRARY_WRITE_TOOLS: ReadonlySet<string> = new Set([
+    'library_add_tracks',
+    'library_add_folder'
+]);
+
+const AUDIT_DEFAULT_LIMIT = 20;
+const AUDIT_MAX_LIMIT = 100;
+const BEFORE_STATE_TIMEOUT_MS = 800;
+const BRIDGE_READY_TIMEOUT_MS = 3000;
+const PLAYLIST_PLAY_TIMEOUT_MS = 25000;
 
 export interface AgentApiControllerOptions {
     userDataDir: string;
@@ -50,11 +85,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** 审计 before 摘要：只保留 {isPlaying, current, currentIndex, queueLength, mode} */
+function summarizePlaybackForAudit(raw: unknown): Record<string, unknown> | undefined {
+    if (!isRecord(raw)) return undefined;
+    const currentRaw = isRecord(raw.current) ? raw.current : null;
+    let current: string | null = null;
+    if (currentRaw) {
+        const title = typeof currentRaw.title === 'string' ? currentRaw.title.trim() : '';
+        const artist = typeof currentRaw.artist === 'string' ? currentRaw.artist.trim() : '';
+        if (title || artist) {
+            current = [title, artist].filter(Boolean).join(' - ');
+        }
+    }
+    return {
+        isPlaying: raw.isPlaying === true,
+        current,
+        currentIndex: typeof raw.currentIndex === 'number' ? raw.currentIndex : -1,
+        queueLength: typeof raw.queueLength === 'number' ? raw.queueLength : 0,
+        mode: typeof raw.mode === 'string' ? raw.mode : null
+    };
+}
+
 @Controller('agentApi')
 export class AgentApiController extends BaseController {
     private readonly store: AgentSettingsStore;
     private readonly discovery: AgentDiscovery;
-    private readonly registry = new ToolRegistry();
+    private readonly auditLogger: AgentAuditLogger;
+    private readonly registry: ToolRegistry;
     private readonly libraryService: AgentLibraryService;
     private readonly bridge: AgentBridge;
     private readonly appVersion: string;
@@ -71,6 +128,11 @@ export class AgentApiController extends BaseController {
         this.appVersion = options.appVersion;
         this.store = new AgentSettingsStore(options.userDataDir);
         this.discovery = new AgentDiscovery(options.userDataDir);
+        this.auditLogger = new AgentAuditLogger(options.userDataDir);
+        this.registry = new ToolRegistry({
+            observer: (event) => this.auditLogger.recordCall(event),
+            beforeCall: (info) => this.beforeToolCall(info)
+        });
         this.libraryService = new AgentLibraryService({
             libraryCacheManager: options.libraryCacheManager,
             similarity: options.similarity,
@@ -182,20 +244,63 @@ export class AgentApiController extends BaseController {
     }
 
     @IpcHandle('agentApi:rotateToken')
-    async rotateToken(): Promise<AgentApiSettingsView> {
+    async rotateToken(scope: unknown): Promise<AgentApiSettingsView> {
+        const target = isRecord(scope) && 'scope' in scope ? scope.scope : scope;
+        if (target !== 'control' && target !== 'admin') {
+            return {...this.buildView(), error: 'Token scope must be control or admin'};
+        }
+        const targetScope: AgentTokenScope = target;
         return this.enqueue(async () => {
             let rotated: AgentApiSettingsRecord;
             try {
-                rotated = this.store.rotateToken();
+                rotated = this.store.rotateToken(targetScope);
             } catch (error) {
                 return {...this.buildView(), error: describeError(error)};
             }
             this.settings = rotated;
             if (this.server) {
-                this.server.setToken(rotated.token);
+                this.server.setTokens(rotated.tokens);
             }
             return this.buildView();
         });
+    }
+
+    @IpcHandle('agentApi:getAudit')
+    async getAudit(limit?: unknown): Promise<AgentAuditEntry[]> {
+        const count = typeof limit === 'number' && Number.isInteger(limit)
+            ? Math.max(1, Math.min(AUDIT_MAX_LIMIT, limit))
+            : AUDIT_DEFAULT_LIMIT;
+        try {
+            return this.auditLogger.readRecent(count);
+        } catch (error) {
+            console.warn('⚠️ 读取 Agent 审计日志失败:', describeError(error));
+            return [];
+        }
+    }
+
+    /** 写操作执行前的审计摘要；失败/未就绪一律返回 undefined，不阻塞工具调用 */
+    private async beforeToolCall(info: ToolCallBeforeInfo): Promise<unknown> {
+        try {
+            if (PLAYBACK_WRITE_TOOLS.has(info.tool)) {
+                if (!this.bridge.isReady()) return undefined;
+                const raw = await this.bridge.request<unknown>(
+                    'playback.getState',
+                    {upcomingLimit: 0},
+                    {timeoutMs: BEFORE_STATE_TIMEOUT_MS}
+                );
+                return summarizePlaybackForAudit(raw);
+            }
+            if (LIBRARY_WRITE_TOOLS.has(info.tool)) {
+                try {
+                    return {totalTracks: this.libraryService.getStats().totalTracks};
+                } catch {
+                    return undefined;
+                }
+            }
+        } catch {
+            // 取摘要失败不影响写操作本身
+        }
+        return undefined;
     }
 
     private registerOwnTools(): void {
@@ -210,13 +315,22 @@ export class AgentApiController extends BaseController {
         this.registry.register('playback_seek', (args) => this.callBridge('playback.seek', {position: args.position}));
         this.registry.register('playback_set_volume', (args) => this.callBridge('playback.setVolume', {volume: args.volume}));
         this.registry.register('playback_set_mode', (args) => this.callBridge('playback.setMode', {mode: args.mode}));
+        this.registry.register('playback_play_track', (args) => this.toolPlayTrack(args));
+        this.registry.register('playback_insert_next', (args) => this.toolInsertNext(args));
+        this.registry.register('playback_jump_to', (args) => this.callBridge('playback.jumpTo', {target: args.target}));
+        this.registry.register('playback_remove_from_queue', (args) => this.callBridge('playback.removeFromQueue', {target: args.target}));
+        this.registry.register('playback_get_operation', (args) => this.callBridge('playback.getOperation', {operationId: args.operationId}));
     }
 
-    private async callBridge(method: string, params: Record<string, unknown>): Promise<unknown> {
+    private async callBridge(
+        method: string,
+        params: Record<string, unknown>,
+        options?: AgentBridgeRequestOptions
+    ): Promise<unknown> {
         if (!this.bridge.isReady()) {
-            await this.bridge.waitReady(3000);
+            await this.bridge.waitReady(BRIDGE_READY_TIMEOUT_MS);
         }
-        return this.bridge.request(method, params);
+        return this.bridge.request(method, params, options);
     }
 
     private toolSystemInfo(): Record<string, unknown> {
@@ -242,7 +356,69 @@ export class AgentApiController extends BaseController {
         };
     }
 
+    private async toolPlayTrack(args: Record<string, unknown>): Promise<unknown> {
+        const trackRef = args.track;
+        if (typeof trackRef !== 'string' || trackRef.length === 0) {
+            throw new ToolError('INVALID_ARGUMENT', 'track must be a non-empty track reference');
+        }
+        const queueModeValue = args.queueMode === undefined ? 'insertNext' : args.queueMode;
+        if (queueModeValue !== 'insertNext' && queueModeValue !== 'replace') {
+            throw new ToolError('INVALID_ARGUMENT', 'queueMode must be one of: insertNext, replace');
+        }
+        const resolved = await this.libraryService.resolvePlaylistForPlay({tracks: [trackRef]});
+        const track = resolved && Array.isArray(resolved.tracks) ? resolved.tracks[0] : undefined;
+        if (!track) {
+            throw new ToolError('TRACK_NOT_FOUND', 'Track was not found', {unresolved: [trackRef]});
+        }
+        return this.callBridge('playback.playTrack', {track, queueMode: queueModeValue});
+    }
+
+    private async toolInsertNext(args: Record<string, unknown>): Promise<unknown> {
+        const hasTrack = args.track !== undefined;
+        const hasTracks = args.tracks !== undefined;
+        if (hasTrack === hasTracks) {
+            throw new ToolError('INVALID_ARGUMENT', 'Exactly one of track or tracks must be provided');
+        }
+        let refs: string[];
+        if (hasTrack) {
+            if (typeof args.track !== 'string' || args.track.length === 0) {
+                throw new ToolError('INVALID_ARGUMENT', 'track must be a non-empty track reference');
+            }
+            refs = [args.track];
+        } else {
+            const tracks = args.tracks;
+            if (!Array.isArray(tracks) || tracks.length === 0 ||
+                tracks.some(track => typeof track !== 'string' || track.length === 0)) {
+                throw new ToolError('INVALID_ARGUMENT', 'tracks must be a non-empty array of non-empty track references');
+            }
+            refs = tracks as string[];
+        }
+        const resolved = await this.libraryService.resolvePlaylistForPlay({tracks: refs});
+        if (!resolved || !Array.isArray(resolved.tracks) || resolved.tracks.length === 0) {
+            throw new ToolError('TRACK_NOT_FOUND', 'No tracks were resolved', {unresolved: refs});
+        }
+        return this.callBridge('playback.insertNext', {tracks: resolved.tracks});
+    }
+
     private async toolPlaylistPlay(args: Record<string, unknown>): Promise<unknown> {
+        const queueModeValue = args.queueMode === undefined ? 'replace' : args.queueMode;
+        if (queueModeValue !== 'replace' && queueModeValue !== 'append' && queueModeValue !== 'insertNext') {
+            throw new ToolError('INVALID_ARGUMENT', 'queueMode must be one of: replace, append, insertNext');
+        }
+        const queueMode: QueueMode = queueModeValue;
+
+        if (queueMode !== 'replace') {
+            for (const key of ['mode', 'start', 'explore', 'persistExplore'] as const) {
+                if (args[key] !== undefined) {
+                    throw new ToolError(
+                        'INVALID_ARGUMENT',
+                        `${key} is only allowed when queueMode is "replace"`,
+                        {parameter: key, queueMode}
+                    );
+                }
+            }
+        }
+
         const hasPlaylist = args.playlist !== undefined;
         const hasTracks = args.tracks !== undefined;
         if (hasPlaylist === hasTracks) {
@@ -277,6 +453,30 @@ export class AgentApiController extends BaseController {
             input.tracks = tracks as string[];
         }
 
+        const operationId = randomUUID();
+
+        if (queueMode !== 'replace') {
+            const resolved = await this.libraryService.resolvePlaylistForPlay(input);
+            if (!resolved || !Array.isArray(resolved.tracks) || resolved.tracks.length === 0) {
+                throw new ToolError('QUEUE_EMPTY', 'No playable tracks were resolved', {
+                    missingTrackIds: resolved?.missingTrackIds ?? []
+                });
+            }
+            const params: Record<string, unknown> = {tracks: resolved.tracks, queueMode, operationId};
+            let result: unknown;
+            try {
+                result = await this.callBridge('playback.playPlaylist', params, {timeoutMs: PLAYLIST_PLAY_TIMEOUT_MS});
+            } catch (error) {
+                throw this.attachOperationIdToError(error, operationId);
+            }
+            return this.finalizePlaylistPlayResult(
+                result,
+                queueMode,
+                operationId,
+                hasPlaylist ? resolved.missingTrackIds : undefined
+            );
+        }
+
         const modeValue = args.mode === undefined ? 'sequence' : args.mode;
         if (typeof modeValue !== 'string' || !(PLAY_MODES as readonly string[]).includes(modeValue)) {
             throw new ToolError('INVALID_ARGUMENT', `mode must be one of: ${PLAY_MODES.join(', ')}`);
@@ -287,6 +487,9 @@ export class AgentApiController extends BaseController {
             if (typeof args.explore !== 'number' || !Number.isFinite(args.explore) || args.explore < 0 || args.explore > 1) {
                 throw new ToolError('INVALID_ARGUMENT', 'explore must be a number between 0 and 1');
             }
+        }
+        if (args.persistExplore !== undefined && typeof args.persistExplore !== 'boolean') {
+            throw new ToolError('INVALID_ARGUMENT', 'persistExplore must be a boolean');
         }
 
         const resolved = await this.libraryService.resolvePlaylistForPlay(input);
@@ -331,26 +534,64 @@ export class AgentApiController extends BaseController {
             }
         }
 
-        const params: Record<string, unknown> = {tracks, startIndex, mode};
-        if (mode === 'radio' && args.explore !== undefined) {
+        const params: Record<string, unknown> = {tracks, startIndex, mode, queueMode: 'replace', operationId};
+        if (args.explore !== undefined) {
             params.explore = args.explore;
         }
+        if (args.persistExplore !== undefined) {
+            params.persistExplore = args.persistExplore;
+        }
 
-        if (!this.bridge.isReady()) {
-            await this.bridge.waitReady(3000);
+        let result: unknown;
+        try {
+            result = await this.callBridge('playback.playPlaylist', params, {timeoutMs: PLAYLIST_PLAY_TIMEOUT_MS});
+        } catch (error) {
+            throw this.attachOperationIdToError(error, operationId);
         }
-        const result = await this.bridge.request<unknown>('playback.playPlaylist', params);
-        if (hasPlaylist && resolved.missingTrackIds && resolved.missingTrackIds.length > 0 && isRecord(result)) {
-            return {...result, missingTrackIds: resolved.missingTrackIds};
+        return this.finalizePlaylistPlayResult(
+            result,
+            'replace',
+            operationId,
+            hasPlaylist ? resolved.missingTrackIds : undefined
+        );
+    }
+
+    /** 把 operationId 合并进 ToolError.details（保留 TIMEOUT 等错误里携带的 state 等字段） */
+    private attachOperationIdToError(error: unknown, operationId: string): unknown {
+        if (!(error instanceof ToolError)) {
+            return error;
         }
-        return result;
+        const details = isRecord(error.details)
+            ? {...error.details, operationId}
+            : {operationId, details: error.details};
+        return new ToolError(error.code, error.message, details, error.httpStatus);
+    }
+
+    private finalizePlaylistPlayResult(
+        result: unknown,
+        queueMode: QueueMode,
+        operationId: string,
+        missingTrackIds?: string[]
+    ): unknown {
+        let output: unknown = result;
+        if (queueMode === 'replace') {
+            output = isRecord(result)
+                ? {...result, operationId, queueMode: 'replace'}
+                : {result, operationId, queueMode: 'replace'};
+        } else if (isRecord(result) && result.operationId === undefined) {
+            output = {...result, operationId};
+        }
+        if (missingTrackIds && missingTrackIds.length > 0 && isRecord(output)) {
+            output = {...output, missingTrackIds};
+        }
+        return output;
     }
 
     private async launchServer(settings: AgentApiSettingsRecord): Promise<void> {
         this.closeServerAndDiscovery();
         const server = new AgentApiServer({
             registry: this.registry,
-            token: settings.token,
+            tokens: settings.tokens,
             appVersion: this.appVersion
         });
 
@@ -429,6 +670,7 @@ export class AgentApiController extends BaseController {
         const running = this.isServerRunning();
         const actualPort = running ? this.server?.actualPort ?? null : null;
         const baseUrl = actualPort !== null ? `http://${LOOPBACK_HOST}:${actualPort}` : null;
+        const tokens = settings?.tokens;
         const view: AgentApiSettingsView = {
             enabled: settings?.enabled ?? false,
             port: settings?.port ?? AGENT_API_DEFAULT_PORT,
@@ -436,7 +678,9 @@ export class AgentApiController extends BaseController {
             actualPort,
             mcpUrl: baseUrl ? `${baseUrl}/mcp` : null,
             restBase: baseUrl ? `${baseUrl}/api/v1` : null,
-            token: settings?.token ?? ''
+            controlToken: tokens?.control ?? '',
+            adminToken: tokens?.admin ?? '',
+            auditFile: this.auditLogger.filePath
         };
         if (this.lastError) {
             view.error = this.lastError;

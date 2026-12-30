@@ -16,12 +16,16 @@ import {McpHandler} from './McpHandler';
 import type {RestHttpResult} from './RestRouter';
 import {RestRouter} from './RestRouter';
 import type {ToolRegistry} from './ToolRegistry';
+import type {AgentApiTokens, AgentTokenScope} from './contracts';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
 export interface AgentApiServerOptions {
     registry: ToolRegistry;
-    token: string;
+    /** 旧单令牌（兼容；视为 admin）。与 tokens 同时提供时以 tokens 为准 */
+    token?: string;
+    /** 双令牌（control / admin），优先于 token */
+    tokens?: AgentApiTokens;
     appVersion: string;
     mcpHandler?: McpHandler;
     restRouter?: RestRouter;
@@ -66,7 +70,15 @@ export class AgentApiServer {
     private closed = false;
 
     constructor(options: AgentApiServerOptions) {
-        this.auth = options.auth ?? new AgentAuth(options.token);
+        if (options.auth) {
+            this.auth = options.auth;
+        } else if (options.tokens) {
+            this.auth = new AgentAuth(options.tokens);
+        } else if (typeof options.token === 'string') {
+            this.auth = new AgentAuth(options.token);
+        } else {
+            throw new Error('AgentApiServer requires token or tokens');
+        }
         this.mcp = options.mcpHandler ?? new McpHandler(options.registry, {serverVersion: options.appVersion});
         this.rest = options.restRouter ?? new RestRouter(options.registry);
         this.logger = options.logger ?? ((line: string) => console.log(line));
@@ -96,6 +108,10 @@ export class AgentApiServer {
 
     setToken(token: string): void {
         this.auth.setToken(token);
+    }
+
+    setTokens(tokens: AgentApiTokens): void {
+        this.auth.setTokens(tokens);
     }
 
     /**
@@ -195,11 +211,11 @@ export class AgentApiServer {
             }
 
             if (isMcpRoute) {
-                await this.handleMcp(req, res, method);
+                await this.handleMcp(req, res, method, auth.scope);
                 return;
             }
             if (isRestRoute) {
-                await this.handleRest(req, res, method, url);
+                await this.handleRest(req, res, method, url, auth.scope);
                 return;
             }
             this.sendJson(res, 404, envelope('NOT_FOUND', 'Not Found'));
@@ -221,7 +237,12 @@ export class AgentApiServer {
         }
     }
 
-    private async handleMcp(req: http.IncomingMessage, res: http.ServerResponse, method: string): Promise<void> {
+    private async handleMcp(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        method: string,
+        scope?: AgentTokenScope
+    ): Promise<void> {
         if (method === 'DELETE') {
             const result = this.mcp.handleDelete({sessionId: firstHeader(req.headers['mcp-session-id'])});
             if (result.status === 204 || result.body === undefined) {
@@ -246,7 +267,7 @@ export class AgentApiServer {
         const result = await this.mcp.handlePost(bodyResult.value, {
             sessionId: firstHeader(req.headers['mcp-session-id']),
             protocolVersion: firstHeader(req.headers['mcp-protocol-version'])
-        });
+        }, scope);
         if (result.status === 204 || result.body === undefined) {
             this.sendEmpty(res, result.status, result.headers);
             return;
@@ -258,14 +279,15 @@ export class AgentApiServer {
         req: http.IncomingMessage,
         res: http.ServerResponse,
         method: string,
-        url: URL
+        url: URL,
+        scope?: AgentTokenScope
     ): Promise<void> {
         if (method !== 'GET' && method !== 'POST') {
-            this.sendRestResult(res, await this.rest.handle(method, url, undefined));
+            this.sendRestResult(res, await this.rest.handle(method, url, undefined, scope));
             return;
         }
         if (method === 'GET') {
-            this.sendRestResult(res, await this.rest.handle('GET', url, undefined));
+            this.sendRestResult(res, await this.rest.handle('GET', url, undefined, scope));
             return;
         }
 
@@ -274,7 +296,7 @@ export class AgentApiServer {
             this.sendJson(res, bodyResult.status, envelope('INVALID_ARGUMENT', bodyResult.message));
             return;
         }
-        this.sendRestResult(res, await this.rest.handle('POST', url, bodyResult.value));
+        this.sendRestResult(res, await this.rest.handle('POST', url, bodyResult.value, scope));
     }
 
     private async readJsonBody(req: http.IncomingMessage): Promise<BodyReadResult> {

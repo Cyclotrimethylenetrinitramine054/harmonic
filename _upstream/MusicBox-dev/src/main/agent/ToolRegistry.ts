@@ -10,7 +10,9 @@
  * 纯 Node 模块：不 import electron，可在普通 Node 进程中做单测。
  */
 
+import * as crypto from 'crypto';
 import {LABEL_MOODS, LABEL_STYLES} from '../services/labels/LabelOverrideService';
+import type {AgentTokenScope} from './contracts';
 
 export type JsonSchemaType = 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null';
 
@@ -43,6 +45,8 @@ export interface ToolDefinition {
     description: string;
     inputSchema: JsonSchema;
     annotations: ToolAnnotations;
+    /** 调用该工具所需的最低令牌权限：control（查询+播放控制）或 admin（全部）。 */
+    requiredScope: AgentTokenScope;
 }
 
 export type ToolHandler = (args: Record<string, unknown>) => Promise<unknown> | unknown;
@@ -56,6 +60,45 @@ export interface ToolErrorPayload {
 export type ToolCallResult =
     | {ok: true; data: unknown}
     | {ok: false; error: ToolErrorPayload};
+
+/** 单次调用的权限上下文；不传 scope 仅用于进程内测试/内部调用，跳过 scope 校验。 */
+export interface ToolCallContext {
+    scope?: AgentTokenScope;
+}
+
+export interface ToolCallBeforeInfo {
+    tool: string;
+    definition: ToolDefinition;
+    args: Record<string, unknown>;
+    scope: AgentTokenScope | 'unknown';
+}
+
+/** 每次工具调用结束（成功/业务失败/参数或权限错误）后的观测事件，供审计日志使用。 */
+export interface ToolCallObserverEvent {
+    tool: string;
+    args: Record<string, unknown>;
+    scope: AgentTokenScope | 'unknown';
+    readOnly: boolean;
+    ok: boolean;
+    data?: unknown;
+    error?: ToolErrorPayload;
+    errorCode?: string;
+    durationMs: number;
+    /** 同一 clientRequestId 命中缓存、未再次执行 handler 时为 true */
+    replayed?: boolean;
+    /** 写操作执行前的摘要（由 beforeCall 钩子提供，可为空） */
+    before?: unknown;
+}
+
+export interface ToolRegistryOptions {
+    observer?: (event: ToolCallObserverEvent) => void;
+    beforeCall?: (info: ToolCallBeforeInfo) => Promise<unknown> | unknown;
+    now?: () => number;
+}
+
+/** 写工具幂等键的有效期（进程内内存表；应用/渲染进程重启即清空）。 */
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const IDEMPOTENCY_MAX_ENTRIES = 500;
 
 /** 工具 handler 抛出该错误 → 作为结构化业务错误返回（ToolRegistry 不记堆栈） */
 export class ToolError extends Error {
@@ -73,10 +116,29 @@ export class ToolError extends Error {
 }
 
 const PLAY_MODES = ['sequence', 'shuffle', 'repeat-one', 'radio'] as const;
+const QUEUE_MODES = ['replace', 'append', 'insertNext'] as const;
 const KEY_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
 const SEARCH_SORTS = ['title', 'artist', 'bpm', 'valence', 'arousal', 'duration', 'addedAt'] as const;
 
 const NO_ARGS: JsonSchema = {type: 'object', properties: {}, additionalProperties: false};
+
+/** 写工具通用幂等键（由 ToolRegistry 提取并从 handler 参数中移除）。 */
+const CLIENT_REQUEST_ID_SCHEMA: JsonSchema = {
+    type: 'string',
+    minLength: 1,
+    maxLength: 128,
+    description:
+        'Optional idempotency key (1-128 chars). Repeating the same write tool with the same key and identical ' +
+        'arguments returns the first result without executing again (in-memory, 24h). Reusing a key with ' +
+        'different arguments returns INVALID_ARGUMENT/IDEMPOTENCY_KEY_CONFLICT. Use a new key for a fresh attempt.'
+};
+
+/** 无参写工具的参数对象：只暴露 clientRequestId。 */
+const WRITE_NO_ARGS: JsonSchema = {
+    type: 'object',
+    properties: {clientRequestId: CLIENT_REQUEST_ID_SCHEMA},
+    additionalProperties: false
+};
 
 const PLAYBACK_TRACK_REF_DESC =
     'Curve reference: fileId (preferred stable id) or filePath (exact or normalized: backslashes + case-insensitive).';
@@ -94,12 +156,14 @@ function objectSchema(
 }
 
 /**
- * 全部对外工具定义（19 个）。修改名称/参数 schema 必须同步：
+ * 全部对外工具定义（24 个；依赖关系：24 = 19 + 5 个 P0 新增工具）。
+ * 修改名称/参数 schema 必须同步：
  * - RestRouter 的路由映射（若路由依赖参数名）
  * - docs/34-Agent接口使用说明.md
  * - _tools/dev/agent-api 下的测试
+ * 权限：仅 library_add_tracks / library_add_folder / analysis_run 需要 admin（见 ADMIN_ONLY_TOOLS）。
  */
-export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
+const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>> = [
     {
         name: 'system_info',
         description:
@@ -183,7 +247,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
                 maxItems: 500,
                 description: 'Absolute local file paths.'
             },
-            analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'}
+            analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['paths']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
@@ -195,7 +260,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         inputSchema: objectSchema({
             path: {type: 'string', minLength: 1, description: 'Absolute local directory path.'},
             register: {type: 'boolean', description: 'Register as a music library root folder (default true).'},
-            analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'}
+            analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['path']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
@@ -208,17 +274,22 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     {
         name: 'analysis_run',
         description: 'Start an incremental library analysis run (never installs the analysis environment).',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playlist_play',
         description:
-            'Start playing a playlist: either an existing app playlist (by name or id) or an explicit list of track references ' +
-            '(fileId or filePath), in the given playback mode. Exactly one of playlist/tracks is required. ' +
-            'mode defaults to sequence, which is sequential loop (next from the last track wraps to the first). ' +
-            'Other modes: shuffle (random), repeat-one (single track loop), radio (similarity radio). ' +
-            'start defaults to index 0. Replaces the current queue and starts playback immediately.',
+            'Play a playlist (existing app playlist by name/id, or explicit track references such as fileId/filePath). ' +
+            'Exactly one of playlist/tracks is required. queueMode controls how the queue is changed: ' +
+            'replace (default) replaces the queue and starts playback immediately using mode/start; ' +
+            'append appends tracks to the end of the queue without interrupting playback; ' +
+            'insertNext inserts tracks right after the current track without interrupting playback. ' +
+            'For append/insertNext, do not pass mode/start/explore/persistExplore (the current mode and playback state are kept). ' +
+            'mode defaults to sequence (sequential loop; next from the last track wraps to the first); ' +
+            'other modes: shuffle (random), repeat-one (single track loop), radio (similarity radio). ' +
+            'start defaults to index 0. For radio, explore is request-scoped unless persistExplore=true ' +
+            '(persistExplore=true writes the app radio explore setting).',
         inputSchema: objectSchema({
             playlist: {
                 description:
@@ -249,55 +320,72 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
                 type: 'number',
                 minimum: 0,
                 maximum: 1,
-                description: 'Radio exploration 0..1 only for mode=radio; updates the app radio explore setting when provided.'
-            }
+                description:
+                    'Radio exploration 0..1 (only with queueMode=replace and mode=radio). Request-scoped by default; ' +
+                    'set persistExplore=true to also save it as the app radio explore setting.'
+            },
+            persistExplore: {
+                type: 'boolean',
+                description: 'Only with queueMode=replace and mode=radio: persist explore as the app radio setting (default false).'
+            },
+            queueMode: {
+                type: 'string',
+                enum: [...QUEUE_MODES],
+                description: 'replace (default) | append | insertNext. append/insertNext do not start playback or change mode.'
+            },
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_get_state',
-        description: 'Get the current playback state: playing/paused, current track, position, duration, volume, mode, queue length. Read-only.',
+        description:
+            'Get the current playback state: playing/paused, current track, position, duration, volume, mode, queue length, ' +
+            'monotonic revision, and a lightweight upcoming preview (upcoming/upcomingCount/upcomingMode). ' +
+            'includeQueue=true returns at most queueLimit queue entries (default 50, max 500). Read-only.',
         inputSchema: objectSchema({
-            includeQueue: {type: 'boolean', description: 'Include the full queue (default false).'},
-            queueLimit: {type: 'integer', minimum: 1, maximum: 10000, description: 'Max queue items returned when includeQueue=true.'}
+            includeQueue: {type: 'boolean', description: 'Include queue entries (default false).'},
+            queueLimit: {type: 'integer', minimum: 1, maximum: 500, description: 'Max queue items returned when includeQueue=true (default 50, max 500).'},
+            upcomingLimit: {type: 'integer', minimum: 0, maximum: 20, description: 'Max upcoming preview entries (default 3, max 20).'}
         }),
         annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_play',
         description: 'Start or resume playback of the current queue/track.',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_pause',
         description: 'Pause playback.',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
     },
     {
         name: 'playback_toggle',
         description: 'Toggle between play and pause.',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_next',
         description: 'Skip to the next track and start playing it.',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_previous',
         description: 'Go to the previous track and start playing it.',
-        inputSchema: NO_ARGS,
+        inputSchema: WRITE_NO_ARGS,
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
         name: 'playback_seek',
         description: 'Seek the current track to an absolute position in seconds.',
         inputSchema: objectSchema({
-            position: {type: 'number', minimum: 0, description: 'Target position in seconds.'}
+            position: {type: 'number', minimum: 0, description: 'Target position in seconds.'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['position']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
@@ -305,7 +393,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         name: 'playback_set_volume',
         description: 'Set playback volume (0..1).',
         inputSchema: objectSchema({
-            volume: {type: 'number', minimum: 0, maximum: 1}
+            volume: {type: 'number', minimum: 0, maximum: 1},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['volume']),
         annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
     },
@@ -315,11 +404,107 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
             'Change the playback mode without changing the queue: sequence (sequential loop), shuffle, repeat-one or radio. ' +
             'Switching to radio regenerates the queue from the current queue (existing behavior).',
         inputSchema: objectSchema({
-            mode: {type: 'string', enum: [...PLAY_MODES]}
+            mode: {type: 'string', enum: [...PLAY_MODES]},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['mode']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'playback_play_track',
+        description:
+            'Play one specific library track (track reference: fileId or filePath). queueMode=insertNext (default): ' +
+            'if the track is already in the current queue, jump to it and play without changing the queue; otherwise insert ' +
+            'it right after the current track and play it, preserving the rest of the queue. queueMode=replace: replace the ' +
+            'queue with this single track and play it. In radio mode the existing radio reorder behavior still applies asynchronously.',
+        inputSchema: objectSchema({
+            track: {type: 'string', minLength: 1, description: 'Track reference: fileId or filePath.'},
+            queueMode: {
+                type: 'string',
+                enum: ['insertNext', 'replace'],
+                description: 'insertNext (default): keep the rest of the queue; replace: queue becomes only this track.'
+            },
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['track']),
+        annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'playback_insert_next',
+        description:
+            'Insert one or more tracks right after the current track (next-up) without changing the current track, ' +
+            'playback state or the rest of the queue order. Provide exactly one of track (single reference) or tracks ' +
+            '(list of references). Does not start playback; in an empty queue the tracks become the queue with no current track.',
+        inputSchema: objectSchema({
+            track: {type: 'string', minLength: 1, description: 'A single track reference (fileId or filePath).'},
+            tracks: {
+                type: 'array',
+                items: {type: 'string', minLength: 1},
+                minItems: 1,
+                maxItems: 200,
+                description: 'Multiple track references, in order.'
+            },
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }),
+        annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'playback_jump_to',
+        description:
+            'Jump to a track already in the current queue and start playing it without changing queue order. ' +
+            'target is a 0-based queue index (integer) or a track reference (fileId/filePath) present in the queue.',
+        inputSchema: objectSchema({
+            target: {
+                description: '0-based queue index (integer) or a track reference string (fileId or filePath).',
+                anyOf: [
+                    {type: 'integer', minimum: 0},
+                    {type: 'string', minLength: 1}
+                ]
+            } as JsonSchema,
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['target']),
+        annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'playback_remove_from_queue',
+        description:
+            'Remove one track from the current queue by 0-based index (integer) or track reference (fileId/filePath). ' +
+            'Removing a non-current track only adjusts the queue and currentIndex. Removing the current track stops it; ' +
+            'if other tracks remain, the next track (or the new last track if it was last) becomes current and is loaded, ' +
+            'and if playback was active it starts playing. If the queue becomes empty, playback stops and current is cleared.',
+        inputSchema: objectSchema({
+            target: {
+                description: '0-based queue index (integer) or a track reference string (fileId or filePath).',
+                anyOf: [
+                    {type: 'integer', minimum: 0},
+                    {type: 'string', minLength: 1}
+                ]
+            } as JsonSchema,
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['target']),
+        annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'playback_get_operation',
+        description:
+            'Get the status/result of a playlist_play operation by operationId (returned by playlist_play, including in ' +
+            'TIMEOUT error details). Operation records are in-memory in the renderer and expire after about 1 hour or ' +
+            'on app/renderer restart. Read-only.',
+        inputSchema: objectSchema({
+            operationId: {type: 'string', minLength: 1, maxLength: 128}
+        }, ['operationId']),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
     }
 ] as const;
+
+const ADMIN_ONLY_TOOLS: ReadonlySet<string> = new Set([
+    'library_add_tracks',
+    'library_add_folder',
+    'analysis_run'
+]);
+
+export const TOOL_DEFINITIONS: readonly ToolDefinition[] = BASE_TOOL_DEFINITIONS.map(definition => ({
+    ...definition,
+    requiredScope: ADMIN_ONLY_TOOLS.has(definition.name) ? 'admin' : 'control'
+}));
 
 const DEFINITION_MAP = new Map<string, ToolDefinition>(TOOL_DEFINITIONS.map(d => [d.name, d]));
 
@@ -454,12 +639,50 @@ export function validateToolArguments(definition: ToolDefinition, rawArgs: unkno
     return {ok: true, value: rawArgs};
 }
 
+interface IdempotencyEntry {
+    tool: string;
+    argsHash: string;
+    expiresAt: number;
+    result?: ToolCallResult;
+    promise?: Promise<ToolCallResult>;
+}
+
+function stableStringify(value: unknown): string {
+    if (value === null || typeof value !== 'object') {
+        return JSON.stringify(value) ?? 'null';
+    }
+    if (Array.isArray(value)) {
+        return `[${value.map(stableStringify).join(',')}]`;
+    }
+    const object = value as Record<string, unknown>;
+    const keys = Object.keys(object).filter(key => object[key] !== undefined).sort();
+    return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringify(object[key])}`).join(',')}}`;
+}
+
+function hashToolArgs(args: Record<string, unknown>): string {
+    return crypto.createHash('sha256').update(stableStringify(args), 'utf8').digest('hex');
+}
+
 /**
  * 工具注册与执行。业务模块通过 `register(name, handler)` 绑定实现；
  * 未绑定的工具（理论上启动组装完成后不应存在）调用时返回 INTERNAL。
+ *
+ * 分层职责（P0）：
+ * - 权限：`call(name, args, {scope})` 校验 requiredScope；`list(scope)` 按 scope 过滤可见工具；
+ * - 幂等：写工具的 `clientRequestId` 在进入 schema 校验前被提取，同一 (scope, tool, 键, 参数哈希)
+ *   重复/并发调用只执行一次并返回首次结果；同键不同参数返回 INVALID_ARGUMENT（details.reason=IDEMPOTENCY_KEY_CONFLICT）；
+ * - 审计：每次已知工具调用结束都会触发 observer（含权限/参数错误与缓存重放），由上层写入审计日志。
  */
 export class ToolRegistry {
     private readonly handlers = new Map<string, ToolHandler>();
+    private readonly idempotency = new Map<string, IdempotencyEntry>();
+    private readonly options: ToolRegistryOptions;
+    private readonly now: () => number;
+
+    constructor(options: ToolRegistryOptions = {}) {
+        this.options = options;
+        this.now = options.now ?? (() => Date.now());
+    }
 
     register(name: string, handler: ToolHandler): void {
         if (!DEFINITION_MAP.has(name)) {
@@ -475,45 +698,236 @@ export class ToolRegistry {
         return this.handlers.has(name);
     }
 
-    list(): ToolDefinition[] {
-        return TOOL_DEFINITIONS.map(def => ({
+    /** scope 缺省返回全部工具定义（内部/测试）；control 只返回允许 control 令牌调用的工具。 */
+    list(scope?: AgentTokenScope): ToolDefinition[] {
+        const defs = scope === 'control'
+            ? TOOL_DEFINITIONS.filter(def => def.requiredScope === 'control')
+            : TOOL_DEFINITIONS;
+        return defs.map(def => ({
             name: def.name,
             description: def.description,
             inputSchema: def.inputSchema,
-            annotations: def.annotations
+            annotations: def.annotations,
+            requiredScope: def.requiredScope
         }));
     }
 
-    async call(name: string, rawArgs: unknown): Promise<ToolCallResult> {
+    async call(name: string, rawArgs: unknown, context: ToolCallContext = {}): Promise<ToolCallResult> {
+        const startedAt = this.now();
         const definition = DEFINITION_MAP.get(name);
         if (!definition) {
             return {ok: false, error: {code: 'NOT_FOUND', message: `Unknown tool: ${name}`}};
         }
+        const scope = context.scope;
+        const effectiveScope: AgentTokenScope | 'unknown' = scope ?? 'unknown';
+        const readOnly = definition.annotations.readOnlyHint === true;
+
+        if (rawArgs !== undefined && rawArgs !== null && !isPlainObject(rawArgs)) {
+            const error = {code: 'INVALID_ARGUMENT', message: 'Arguments must be a JSON object', details: ['arguments: expected object']};
+            this.observe({
+                tool: name, args: {}, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                durationMs: this.now() - startedAt
+            });
+            return {ok: false, error};
+        }
+
+        const originalArgs: Record<string, unknown> = isPlainObject(rawArgs) ? {...rawArgs} : {};
+        let clientRequestId: string | undefined;
+        if (Object.prototype.hasOwnProperty.call(originalArgs, 'clientRequestId')) {
+            const rawRequestId = originalArgs.clientRequestId;
+            delete originalArgs.clientRequestId;
+            if (typeof rawRequestId !== 'string' || rawRequestId.length < 1 || rawRequestId.length > 128) {
+                const error = {
+                    code: 'INVALID_ARGUMENT',
+                    message: 'Invalid arguments: clientRequestId: must be a string of 1-128 characters',
+                    details: ['clientRequestId: must be a string of 1-128 characters']
+                };
+                this.observe({
+                    tool: name, args: originalArgs, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                    durationMs: this.now() - startedAt
+                });
+                return {ok: false, error};
+            }
+            clientRequestId = rawRequestId;
+        }
+
+        if (scope && definition.requiredScope === 'admin' && scope !== 'admin') {
+            const error = {
+                code: 'FORBIDDEN',
+                message: `Tool ${name} requires admin scope`,
+                details: {requiredScope: 'admin', scope}
+            };
+            this.observe({
+                tool: name, args: originalArgs, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                durationMs: this.now() - startedAt
+            });
+            return {ok: false, error};
+        }
+
         const handler = this.handlers.get(name);
         if (!handler) {
-            return {ok: false, error: {code: 'INTERNAL', message: `Tool handler is not registered: ${name}`}};
+            const error = {code: 'INTERNAL', message: `Tool handler is not registered: ${name}`};
+            this.observe({
+                tool: name, args: originalArgs, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                durationMs: this.now() - startedAt
+            });
+            return {ok: false, error};
         }
-        const validation = validateToolArguments(definition, rawArgs);
+
+        const validation = validateToolArguments(definition, originalArgs);
         if (!validation.ok || !validation.value) {
-            return {
-                ok: false,
-                error: {
-                    code: 'INVALID_ARGUMENT',
-                    message: validation.message || 'Invalid arguments',
-                    details: validation.details
-                }
+            const error = {
+                code: 'INVALID_ARGUMENT',
+                message: validation.message || 'Invalid arguments',
+                details: validation.details
             };
+            this.observe({
+                tool: name, args: originalArgs, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                durationMs: this.now() - startedAt
+            });
+            return {ok: false, error};
+        }
+        const args = validation.value;
+
+        if (clientRequestId && !readOnly) {
+            const now = this.now();
+            this.pruneIdempotency(now);
+            const key = `${scope ?? 'unscoped'}:${name}:${clientRequestId}`;
+            const argsHash = hashToolArgs(args);
+            const existing = this.idempotency.get(key);
+            if (existing && existing.expiresAt > now) {
+                if (existing.tool !== name || existing.argsHash !== argsHash) {
+                    const error = {
+                        code: 'INVALID_ARGUMENT',
+                        message: 'clientRequestId was already used with different arguments',
+                        details: {clientRequestId, reason: 'IDEMPOTENCY_KEY_CONFLICT'}
+                    };
+                    this.observe({
+                        tool: name, args, scope: effectiveScope, readOnly, ok: false, error, errorCode: error.code,
+                        durationMs: this.now() - startedAt
+                    });
+                    return {ok: false, error};
+                }
+                let result: ToolCallResult;
+                if (existing.result) {
+                    result = existing.result;
+                } else if (existing.promise) {
+                    result = await existing.promise;
+                } else {
+                    result = {ok: false, error: {code: 'INTERNAL', message: 'Idempotency entry is not available'}};
+                }
+                this.observe({
+                    tool: name, args, scope: effectiveScope, readOnly,
+                    ok: result.ok,
+                    data: result.ok ? result.data : undefined,
+                    error: result.ok ? undefined : result.error,
+                    errorCode: result.ok ? undefined : result.error.code,
+                    durationMs: this.now() - startedAt,
+                    replayed: true
+                });
+                return result;
+            }
+
+            const invocation = this.invokeHandler(definition, name, handler, args, effectiveScope);
+            const resultPromise = invocation.then(outcome => outcome.result);
+            const entry: IdempotencyEntry = {
+                tool: name,
+                argsHash,
+                expiresAt: now + IDEMPOTENCY_TTL_MS,
+                promise: resultPromise
+            };
+            this.idempotency.set(key, entry);
+            this.trimIdempotency();
+            const outcome = await invocation;
+            entry.result = outcome.result;
+            entry.promise = undefined;
+            entry.expiresAt = this.now() + IDEMPOTENCY_TTL_MS;
+            this.observe({
+                tool: name, args, scope: effectiveScope, readOnly,
+                ok: outcome.result.ok,
+                data: outcome.result.ok ? outcome.result.data : undefined,
+                error: outcome.result.ok ? undefined : outcome.result.error,
+                errorCode: outcome.result.ok ? undefined : outcome.result.error.code,
+                durationMs: this.now() - startedAt,
+                before: outcome.before
+            });
+            return outcome.result;
+        }
+
+        const outcome = await this.invokeHandler(definition, name, handler, args, effectiveScope);
+        this.observe({
+            tool: name, args, scope: effectiveScope, readOnly,
+            ok: outcome.result.ok,
+            data: outcome.result.ok ? outcome.result.data : undefined,
+            error: outcome.result.ok ? undefined : outcome.result.error,
+            errorCode: outcome.result.ok ? undefined : outcome.result.error.code,
+            durationMs: this.now() - startedAt,
+            before: outcome.before
+        });
+        return outcome.result;
+    }
+
+    private observe(event: ToolCallObserverEvent): void {
+        if (!this.options.observer) return;
+        try {
+            this.options.observer(event);
+        } catch (error) {
+            console.warn('⚠️ Agent 审计观察器执行失败:', error instanceof Error ? error.message : String(error));
+        }
+    }
+
+    private async invokeHandler(
+        definition: ToolDefinition,
+        name: string,
+        handler: ToolHandler,
+        args: Record<string, unknown>,
+        scope: AgentTokenScope | 'unknown'
+    ): Promise<{result: ToolCallResult; before?: unknown}> {
+        let before: unknown;
+        if (definition.annotations.readOnlyHint !== true && this.options.beforeCall) {
+            try {
+                before = await this.options.beforeCall({tool: name, definition, args, scope});
+            } catch {
+                before = undefined;
+            }
         }
         try {
-            const data = await handler(validation.value);
-            return {ok: true, data};
+            const data = await handler(args);
+            return {result: {ok: true, data}, before};
         } catch (error) {
             if (error instanceof ToolError) {
-                return {ok: false, error: {code: error.code, message: error.message, details: error.details}};
+                return {
+                    result: {ok: false, error: {code: error.code, message: error.message, details: error.details}},
+                    before
+                };
             }
             // 不把内部异常堆栈泄漏给客户端；只记一行摘要（不含参数/令牌）。
             console.error(`❌ Agent 工具执行失败 ${name}:`, error instanceof Error ? error.message : String(error));
-            return {ok: false, error: {code: 'INTERNAL', message: `Internal error while executing tool: ${name}`}};
+            return {
+                result: {ok: false, error: {code: 'INTERNAL', message: `Internal error while executing tool: ${name}`}},
+                before
+            };
+        }
+    }
+
+    private pruneIdempotency(now: number): void {
+        for (const [key, entry] of this.idempotency) {
+            if (!entry.promise && entry.expiresAt <= now) {
+                this.idempotency.delete(key);
+            }
+        }
+    }
+
+    private trimIdempotency(): void {
+        while (this.idempotency.size > IDEMPOTENCY_MAX_ENTRIES) {
+            let evicted = false;
+            for (const [key, entry] of this.idempotency) {
+                if (entry.promise) continue;
+                this.idempotency.delete(key);
+                evicted = true;
+                break;
+            }
+            if (!evicted) break;
         }
     }
 }

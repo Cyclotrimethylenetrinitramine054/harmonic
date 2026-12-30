@@ -641,7 +641,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
         getSettings: () => ipcRenderer.invoke('agentApi:getSettings'),
         updateSettings: (patch: { enabled?: boolean; port?: number }) =>
             ipcRenderer.invoke('agentApi:updateSettings', patch),
-        rotateToken: () => ipcRenderer.invoke('agentApi:rotateToken'),
+        rotateToken: (scope: 'control' | 'admin') =>
+            ipcRenderer.invoke('agentApi:rotateToken', scope),
+        getAudit: (limit?: number) =>
+            ipcRenderer.invoke('agentApi:getAudit', limit),
     },
 
     // 内置 Agent 接口：主进程 ↔ 主窗口渲染进程的请求/响应桥

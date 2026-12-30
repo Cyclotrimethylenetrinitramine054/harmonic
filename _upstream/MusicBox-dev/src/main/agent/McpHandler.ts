@@ -9,6 +9,7 @@
 
 import * as crypto from 'crypto';
 import type {ToolRegistry} from './ToolRegistry';
+import type {AgentTokenScope} from './contracts';
 
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-11-25'];
 export const MCP_HIGHEST_PROTOCOL_VERSION = '2025-11-25';
@@ -101,7 +102,11 @@ export class McpHandler {
         this.sessions.clear();
     }
 
-    async handlePost(parsedBody: unknown, headers: McpRequestHeaders): Promise<McpHttpResponse> {
+    async handlePost(
+        parsedBody: unknown,
+        headers: McpRequestHeaders,
+        scope?: AgentTokenScope
+    ): Promise<McpHttpResponse> {
         if (!isPlainObject(parsedBody)) {
             return {status: 400, body: rpcError(null, JSON_RPC_INVALID_REQUEST, 'Invalid Request')};
         }
@@ -195,9 +200,20 @@ export class McpHandler {
                 session.initialized = true;
                 return {status: 200, body: rpcResult(id, {})};
             case 'tools/list':
-                return {status: 200, body: rpcResult(id, {tools: this.registry.list()})};
+                return {
+                    status: 200,
+                    body: rpcResult(id, {
+                        // MCP Tool 仅暴露标准字段；requiredScope 等内部字段不对外
+                        tools: this.registry.list(scope).map(tool => ({
+                            name: tool.name,
+                            description: tool.description,
+                            inputSchema: tool.inputSchema,
+                            annotations: tool.annotations
+                        }))
+                    })
+                };
             case 'tools/call':
-                return {status: 200, body: await this.handleToolsCall(id, body.params)};
+                return {status: 200, body: await this.handleToolsCall(id, body.params, scope)};
             default:
                 return {status: 200, body: rpcError(id, JSON_RPC_METHOD_NOT_FOUND, 'Method not found')};
         }
@@ -216,7 +232,11 @@ export class McpHandler {
         return {status: 204};
     }
 
-    private async handleToolsCall(id: JsonRpcId, params: unknown): Promise<Record<string, unknown>> {
+    private async handleToolsCall(
+        id: JsonRpcId,
+        params: unknown,
+        scope?: AgentTokenScope
+    ): Promise<Record<string, unknown>> {
         if (!isPlainObject(params)) {
             return rpcError(id, JSON_RPC_INVALID_PARAMS, 'Invalid params: expected an object with name/arguments');
         }
@@ -231,7 +251,7 @@ export class McpHandler {
             args = params.arguments;
         }
 
-        const outcome = await this.registry.call(params.name, args);
+        const outcome = await this.registry.call(params.name, args, {scope});
         const envelope = outcome.ok
             ? {ok: true, data: outcome.data === undefined ? null : outcome.data}
             : {ok: false, error: outcome.error};

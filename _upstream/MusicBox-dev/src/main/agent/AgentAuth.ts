@@ -3,11 +3,14 @@
  *
  * - 仅允许回环地址：Host 必须严格等于 `127.0.0.1:<实际端口>`；
  * - 拒绝任何带 Origin 头的请求（不提供 CORS，不面向浏览器页面）；
- * - `Authorization: Bearer <token>`，对 SHA-256 摘要做 timingSafeEqual 比较。
+ * - `Authorization: Bearer <token>`，对 SHA-256 摘要做 timingSafeEqual 比较；
+ * - 双令牌（control / admin）：先比 admin 再比 control，命中后返回对应 scope；
+ *   兼容旧单令牌构造（字符串）与 setToken() —— 单令牌按 admin 处理。
  */
 
 import * as crypto from 'crypto';
 import type {IncomingMessage} from 'http';
+import type {AgentApiTokens, AgentTokenScope} from './contracts';
 
 export const LOOPBACK_HOST = '127.0.0.1';
 
@@ -17,6 +20,7 @@ export interface AuthResult {
     code?: 'UNAUTHORIZED' | 'FORBIDDEN';
     message?: string;
     headers?: Record<string, string>;
+    scope?: AgentTokenScope;
 }
 
 function digest(value: string): Buffer {
@@ -38,15 +42,30 @@ function forbidden(message: string): AuthResult {
 }
 
 export class AgentAuth {
-    private tokenDigest: Buffer;
+    private adminDigest: Buffer;
+    private controlDigest: Buffer;
 
-    constructor(token: string) {
-        this.tokenDigest = digest(token);
+    constructor(tokens: AgentApiTokens | string) {
+        if (typeof tokens === 'string') {
+            // 旧单令牌兼容：视为 admin（control 与 admin 相同，verify 先命中 admin）
+            this.adminDigest = digest(tokens);
+            this.controlDigest = this.adminDigest;
+        } else {
+            this.adminDigest = digest(tokens.admin);
+            this.controlDigest = digest(tokens.control);
+        }
     }
 
-    /** 轮换令牌：旧令牌在下一次请求立即失效 */
+    /** 更新双令牌（新 API）；旧令牌在下一次请求立即失效 */
+    setTokens(tokens: AgentApiTokens): void {
+        this.adminDigest = digest(tokens.admin);
+        this.controlDigest = digest(tokens.control);
+    }
+
+    /** @deprecated 旧单令牌 API；保留兼容：把 admin/control 都更新为该令牌（等价单令牌模式） */
     setToken(token: string): void {
-        this.tokenDigest = digest(token);
+        this.adminDigest = digest(token);
+        this.controlDigest = this.adminDigest;
     }
 
     verify(req: IncomingMessage, actualPort: number): AuthResult {
@@ -73,9 +92,17 @@ export class AgentAuth {
         }
 
         const presented = digest(match[1]);
-        if (presented.length !== this.tokenDigest.length || !crypto.timingSafeEqual(presented, this.tokenDigest)) {
-            return unauthorized();
+        if (presented.length === this.adminDigest.length && presented.length === this.controlDigest.length) {
+            // 两枚令牌都参与比较（不短路），命中 admin 优先（两令牌相同 → 视为 admin）
+            const isAdmin = crypto.timingSafeEqual(presented, this.adminDigest);
+            const isControl = crypto.timingSafeEqual(presented, this.controlDigest);
+            if (isAdmin) {
+                return {ok: true, scope: 'admin'};
+            }
+            if (isControl) {
+                return {ok: true, scope: 'control'};
+            }
         }
-        return {ok: true};
+        return unauthorized();
     }
 }

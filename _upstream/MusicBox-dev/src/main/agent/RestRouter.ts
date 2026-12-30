@@ -6,6 +6,7 @@
  */
 
 import {getToolDefinition, type JsonSchema, type ToolRegistry} from './ToolRegistry';
+import type {AgentTokenScope} from './contracts';
 
 type HttpMethod = 'GET' | 'POST';
 
@@ -34,7 +35,12 @@ export const AGENT_REST_ROUTES: readonly ToolRoute[] = [
     {method: 'POST', path: '/api/v1/player/previous', tool: 'playback_previous'},
     {method: 'POST', path: '/api/v1/player/seek', tool: 'playback_seek'},
     {method: 'POST', path: '/api/v1/player/volume', tool: 'playback_set_volume'},
-    {method: 'POST', path: '/api/v1/player/mode', tool: 'playback_set_mode'}
+    {method: 'POST', path: '/api/v1/player/mode', tool: 'playback_set_mode'},
+    {method: 'POST', path: '/api/v1/player/play-track', tool: 'playback_play_track'},
+    {method: 'POST', path: '/api/v1/player/queue/insert-next', tool: 'playback_insert_next'},
+    {method: 'POST', path: '/api/v1/player/queue/jump', tool: 'playback_jump_to'},
+    {method: 'POST', path: '/api/v1/player/queue/remove', tool: 'playback_remove_from_queue'},
+    {method: 'GET', path: '/api/v1/player/operation', tool: 'playback_get_operation'}
 ];
 
 export interface RestHttpResult {
@@ -146,7 +152,7 @@ function errorEnvelope(code: string, message: string, details?: unknown): Record
 export class RestRouter {
     constructor(private readonly registry: ToolRegistry) {}
 
-    async handle(method: string, url: URL, body: unknown): Promise<RestHttpResult> {
+    async handle(method: string, url: URL, body: unknown, scope?: AgentTokenScope): Promise<RestHttpResult> {
         const upperMethod = method.toUpperCase();
         const pathname = normalizePathname(url.pathname);
 
@@ -174,7 +180,7 @@ export class RestRouter {
             return {status: 400, body: errorEnvelope('INVALID_ARGUMENT', 'Request body must be a JSON object')};
         }
 
-        const outcome = await this.registry.call(route.tool, args);
+        const outcome = await this.registry.call(route.tool, args, {scope});
         if (outcome.ok) {
             return {status: 200, body: {ok: true, data: outcome.data === undefined ? null : outcome.data}};
         }
