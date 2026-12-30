@@ -11,6 +11,12 @@ HARMONIC 的核心不是"又一个播放器"，而是**内容驱动的连续播�
 
 ---
 
+## 下载安装
+
+可直接从 GitHub Releases 安装：打开 [最新 Release](https://github.com/Cyclotrimethylenetrinitramine054/harmonic/releases/latest)，下载 `HARMONIC-<版本>-setup.exe`，双击按向导安装即可（覆盖安装会保留用户数据 `MusicBoxData` 与 Python 运行时）。历史版本与每次的更新说明见 [Releases](https://github.com/Cyclotrimethylenetrinitramine054/harmonic/releases)。
+
+---
+
 ## 免责声明
 
 本项目**不提供、不内置、不分发任何音乐下载源或音源插件**。代码中的插件宿主只是通用加载机制，
@@ -50,7 +56,7 @@ HARMONIC 的核心不是"又一个播放器"，而是**内容驱动的连续播�
 - **可靠性与安全**：写工具 `clientRequestId` 幂等、`playlist_play` 操作记录与查询、可取消的待执行写命令与最新意图优先、双令牌独立轮换（可选宽限期与剩余时间响应头）、操作审计（`<userData>/agent-audit.jsonl`，脱敏且不含令牌）、端口被占用时自动回退并以 `<userData>/agent-api-info.json` 公布实际端口（不含令牌）。MCP 客户端兼容 `2025-06-18` / `2025-11-25` 会话与 DSH 的版本探测回退。
 - **鉴权**：两枚随机令牌保存在 `<userData>/agent-api-settings.json`，所有请求需 `Authorization: Bearer <令牌>`；默认端口 `39821`（被占用时自动回退系统分配端口）。
 
-> 本机开发文档 `docs/34-Agent接口使用说明.md` 含完整工具 / 参数 / 错误码 / 验收清单（`docs/` 不随公开仓库分发）；接口测试说明见 [`_tools/dev/agent-api/README.md`](_tools/dev/agent-api/README.md)。
+> 完整的使用说明（工具 / 参数 / 错误码 / 验收清单）见 [`docs/34-Agent接口使用说明.md`](docs/34-Agent接口使用说明.md)；接口测试说明见 [`_tools/dev/agent-api/README.md`](_tools/dev/agent-api/README.md)。
 
 ---
 

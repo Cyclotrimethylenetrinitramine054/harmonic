@@ -67,6 +67,7 @@ _upstream/MusicBox-dev/data/radio/radio.json
 _upstream/MusicBox-dev/data/radio/vectors.f32
 _upstream/MusicBox-dev/data/radio/label-overrides.json
 # ---------- 仅在本地保留、不进入公开仓库的文档 ----------
-/docs/
+# 公开仓库只收录 Agent / MCP 接口使用说明；其余本地开发文档与交接记录不入库
+/docs/*
+!/docs/34-Agent接口使用说明.md
 /HANDOFF.md
-
