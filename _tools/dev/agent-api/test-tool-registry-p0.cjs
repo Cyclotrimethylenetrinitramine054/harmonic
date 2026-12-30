@@ -2,7 +2,7 @@
 
 /**
  * P0 核心契约测试（吸收 temp/p0-lead/test-core.cjs 的 83 断言 + W-B 的 auth-scope 断言，并补充边界）：
- * - ToolRegistry：24 工具、scope 列表/调用裁决、admin-only 集合、写工具 schema；
+ * - ToolRegistry：26 工具、scope 列表/调用裁决（control 23 / admin 26）、admin-only 集合、写工具 schema；
  * - 幂等：同 (scope, tool, clientRequestId) 同参数重放/并发只执行一次、冲突、只读不缓存、TTL、错误重放；
  * - observer / beforeCall 钩子与异常隔离；
  * - AgentAuditLogger：脱敏、摘要、readRecent、损坏行、轮转、默认/夹取 limit；
@@ -103,18 +103,20 @@ function bearer(token, port = 39821) {
 (async () => {
     // =====================================================================
     await section('ToolRegistry scope & list', async () => {
-        eq(TOOL_DEFINITIONS.length, 24, 'tool count');
+        eq(TOOL_DEFINITIONS.length, 26, 'tool count');
         const registry = new ToolRegistry();
-        eq(registry.list().length, 24, 'list all 24');
-        eq(registry.list('admin').length, 24, 'admin sees 24');
+        eq(registry.list().length, 26, 'list all 26');
+        eq(registry.list('admin').length, 26, 'admin sees 26');
         const controlTools = registry.list('control');
-        eq(controlTools.length, 21, 'control sees 21');
+        eq(controlTools.length, 23, 'control sees 23');
         for (const adminOnly of ADMIN_ONLY) {
             ok(!controlTools.some(t => t.name === adminOnly), 'control list excludes ' + adminOnly);
         }
         ok(controlTools.every(t => t.requiredScope === 'control'), 'control list scope');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_play_track' && t.requiredScope === 'control'), 'new queue tool control');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_get_operation' && t.requiredScope === 'control'), 'op tool control');
+        ok(TOOL_DEFINITIONS.some(t => t.name === 'job_status' && t.requiredScope === 'control'), 'job_status control');
+        ok(TOOL_DEFINITIONS.some(t => t.name === 'job_cancel' && t.requiredScope === 'control'), 'job_cancel control');
         ok(registry.list().every(t => t.requiredScope === 'control' || t.requiredScope === 'admin'), 'internal list exposes requiredScope');
         eq(TOOL_DEFINITIONS.filter(t => t.requiredScope === 'admin').map(t => t.name).sort(), [...ADMIN_ONLY].sort(), 'admin-only definitions');
         eq(controlTools.map(t => t.name), TOOL_DEFINITIONS.filter(t => t.requiredScope === 'control').map(t => t.name), 'control list order');
@@ -132,6 +134,15 @@ function bearer(token, port = 39821) {
         eq(playSchema.clientRequestId.type, 'string', 'playlist_play clientRequestId');
         eq(defMap.get('playback_play_track').inputSchema.properties.queueMode.enum, ['insertNext', 'replace'], 'play_track queueMode enum');
         eq(defMap.get('library_add_tracks').inputSchema.properties.clientRequestId.maxLength, 128, 'clientRequestId maxLength');
+        for (const name of ['library_add_tracks', 'library_add_folder', 'analysis_run']) {
+            const props = defMap.get(name).inputSchema.properties;
+            eq(props.wait.type, 'boolean', `${name} wait schema`);
+            eq([props.waitMs.type, props.waitMs.minimum, props.waitMs.maximum], ['integer', 0, 600000], `${name} waitMs schema`);
+        }
+        eq(defMap.get('job_status').annotations.readOnlyHint, true, 'job_status read-only');
+        eq(defMap.get('job_cancel').annotations.readOnlyHint, false, 'job_cancel write');
+        eq(defMap.get('job_status').inputSchema.required, ['jobId'], 'job_status requires jobId');
+        eq(defMap.get('job_cancel').inputSchema.required, ['jobId'], 'job_cancel requires jobId');
         for (const def of TOOL_DEFINITIONS) {
             const props = def.inputSchema.properties ?? {};
             if (def.annotations.readOnlyHint === true) {

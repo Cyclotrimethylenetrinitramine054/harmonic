@@ -12,6 +12,34 @@ import type {TrackMetadata} from '../types/global';
 
 const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.wma', '.ape'];
 const BATCH_SIZE = 10;
+/** 扫描过程中增量保存缓存的最小间隔（毫秒），避免每个小批次都整表写盘。 */
+const SCAN_SAVE_INTERVAL_MS = 2000;
+
+/** 目录扫描进度（Agent 长任务用；阶段：discovering → scanning → saving）。 */
+export interface DirectoryScanProgress {
+    phase: 'discovering' | 'scanning' | 'saving';
+    processed: number;
+    total: number;
+    added: number;
+    failed: number;
+}
+
+export interface DirectoryScanOptions {
+    /** 协作式取消：每个目录/批次边界检查；返回 true 时停止后续扫描。 */
+    shouldCancel?: () => boolean;
+    onProgress?: (progress: DirectoryScanProgress) => void;
+}
+
+export interface DirectoryScanResult {
+    success: boolean;
+    canceled: boolean;
+    totalFiles: number;
+    processed: number;
+    parsed: number;
+    failed: number;
+    added: number;
+    error?: string;
+}
 
 @Controller('library')
 export class LibraryController extends BaseController {
@@ -251,28 +279,74 @@ export class LibraryController extends BaseController {
 
     @IpcHandle('library:scanDirectory')
     async scanDirectory(directoryPath: string): Promise<boolean> {
+        const result = await this.scanDirectoryWithProgress(directoryPath);
+        return result.success && !result.canceled;
+    }
+
+    /**
+     * 可统计进度、可协作取消的目录扫描封装（Agent 长任务使用；IPC 的 scanDirectory 复用同一实现）。
+     * 与旧行为一致：每批解析后向渲染端发 library:scanProgress，完成后发 library:updated；
+     * 额外支持按批增量写入 LibraryCacheManager（节流保存），取消时不登记 scannedDirectory/统计并冲刷已入库批次。
+     */
+    async scanDirectoryWithProgress(
+        directoryPath: string,
+        options: DirectoryScanOptions = {}
+    ): Promise<DirectoryScanResult> {
         try {
             const scanStartTime = Date.now();
             const isNetwork = this.networkFileAdapter.isNetworkPath(directoryPath);
 
             if (isNetwork) {
-                return this.scanNetworkDirectory(directoryPath, scanStartTime);
+                const ok = await this.scanNetworkDirectory(directoryPath, scanStartTime);
+                return {
+                    success: ok,
+                    canceled: false,
+                    totalFiles: 0,
+                    processed: 0,
+                    parsed: 0,
+                    failed: 0,
+                    added: 0,
+                    ...(ok ? {} : {error: '扫描网络目录失败'})
+                };
             }
 
+            const shouldCancel = options.shouldCancel ?? (() => false);
+            const reportProgress = (progress: DirectoryScanProgress): void => {
+                try {
+                    options.onProgress?.(progress);
+                } catch (error) {
+                    console.warn('⚠️ 扫描进度回调失败:', error instanceof Error ? error.message : String(error));
+                }
+            };
             const tracks: any[] = [];
-            const tracksToCache: any[] = [];
             const fsPromises = fs.promises;
+            const knownPaths = new Set<string>(
+                this.libraryCacheManager.getAllTracks().map((track: any) => String(track.filePath ?? ''))
+            );
+            let added = 0;
+            let parsed = 0;
+            let failed = 0;
+            let processed = 0;
+            let lastSaveAt = Date.now();
 
-            const collectFiles = async (dir: string): Promise<{ path: string; stat: fs.Stats; name: string }[]> => {
+            reportProgress({phase: 'discovering', processed: 0, total: 0, added: 0, failed: 0});
+
+            const collectFiles = async (dir: string): Promise<{files: { path: string; stat: fs.Stats; name: string }[]; canceled: boolean}> => {
                 const files: any[] = [];
+                if (shouldCancel()) return {files, canceled: true};
                 try {
                     const items = await fsPromises.readdir(dir);
                     const itemPaths = items.map(i => path.join(dir, i));
                     const stats = await Promise.all(itemPaths.map(p => fsPromises.stat(p).catch(() => null)));
                     for (let i = 0; i < items.length; i++) {
+                        if (shouldCancel()) return {files, canceled: true};
                         const stat = stats[i];
                         if (!stat) continue;
-                        if (stat.isDirectory()) files.push(...await collectFiles(itemPaths[i]));
+                        if (stat.isDirectory()) {
+                            const nested = await collectFiles(itemPaths[i]);
+                            files.push(...nested.files);
+                            if (nested.canceled) return {files, canceled: true};
+                        }
                         else if (AUDIO_EXTENSIONS.includes(path.extname(items[i]).toLowerCase())) {
                             files.push({path: itemPaths[i], stat, name: items[i]});
                         }
@@ -280,12 +354,32 @@ export class LibraryController extends BaseController {
                 } catch (e: any) {
                     console.error(`扫描目录错误 ${dir}:`, e.message);
                 }
-                return files;
+                return {files, canceled: false};
             };
 
-            const files = await collectFiles(directoryPath);
+            const discovered = await collectFiles(directoryPath);
+            const files = discovered.files;
+            const totalFiles = files.length;
+            let canceled = discovered.canceled;
+
+            if (canceled) {
+                return {
+                    success: true,
+                    canceled: true,
+                    totalFiles,
+                    processed: 0,
+                    parsed: 0,
+                    failed: 0,
+                    added: 0
+                };
+            }
+            reportProgress({phase: 'scanning', processed: 0, total: totalFiles, added: 0, failed: 0});
 
             for (let i = 0; i < files.length; i += BATCH_SIZE) {
+                if (shouldCancel()) {
+                    canceled = true;
+                    break;
+                }
                 const batch = files.slice(i, i + BATCH_SIZE);
                 const results = await Promise.all(batch.map(async ({path: fp, stat, name}) => {
                     try {
@@ -308,38 +402,101 @@ export class LibraryController extends BaseController {
                     }
                 }));
 
+                const batchToCache: any[] = [];
                 for (const r of results) {
                     if (r) {
                         tracks.push(r.trackData);
-                        tracksToCache.push(r);
+                        batchToCache.push(r);
+                        parsed++;
+                    } else {
+                        failed++;
                     }
                 }
+                processed += batch.length;
+                if (batchToCache.length > 0) {
+                    const addedTracks = this.libraryCacheManager.addTracks(batchToCache);
+                    for (const track of addedTracks) {
+                        const filePath = String((track as any)?.filePath ?? '');
+                        if (filePath && !knownPaths.has(filePath)) {
+                            knownPaths.add(filePath);
+                            added++;
+                        }
+                    }
+                }
+                reportProgress({phase: 'scanning', processed, total: totalFiles, added, failed});
 
                 const win = this.windowManager.getMainWindow();
                 if (win && tracks.length > 0) {
                     win.webContents.send('library:scanProgress', {
-                        current: i + batch.length,
-                        total: files.length,
+                        current: processed,
+                        total: totalFiles,
                         tracks: tracks.length
                     });
                 }
-            }
-
-            if (tracksToCache.length > 0) {
-                this.libraryCacheManager.addTracks(tracksToCache);
-                this.libraryCacheManager.addScannedDirectory(directoryPath);
-                const scanDuration = Date.now() - scanStartTime;
-                this.libraryCacheManager.updateScanStatistics(scanStartTime, scanDuration);
-                await this.libraryCacheManager.saveCache();
+                if (batchToCache.length > 0 && Date.now() - lastSaveAt >= SCAN_SAVE_INTERVAL_MS) {
+                    try {
+                        await this.libraryCacheManager.saveCache();
+                        lastSaveAt = Date.now();
+                    } catch (saveError: any) {
+                        console.error('❌ 扫描增量保存缓存失败:', saveError?.message ?? saveError);
+                    }
+                }
+                if (shouldCancel()) {
+                    canceled = true;
+                    break;
+                }
             }
 
             const allTracks = this.libraryCacheManager.getAllTracks();
             const win = this.windowManager.getMainWindow();
+
+            if (canceled) {
+                // 取消：已解析并入库的批次保留（已增量写内存），这里冲刷一次磁盘；不登记 scannedDirectory/统计
+                if (parsed > 0) {
+                    await this.libraryCacheManager.saveCache();
+                }
+                if (win) win.webContents.send('library:updated', allTracks);
+                return {
+                    success: true,
+                    canceled: true,
+                    totalFiles,
+                    processed,
+                    parsed,
+                    failed,
+                    added
+                };
+            }
+
+            if (parsed > 0) {
+                this.libraryCacheManager.addScannedDirectory(directoryPath);
+                const scanDuration = Date.now() - scanStartTime;
+                this.libraryCacheManager.updateScanStatistics(scanStartTime, scanDuration);
+                reportProgress({phase: 'saving', processed, total: totalFiles, added, failed});
+                await this.libraryCacheManager.saveCache();
+            }
+
             if (win) win.webContents.send('library:updated', allTracks);
-            return true;
+            return {
+                success: true,
+                canceled: false,
+                totalFiles,
+                processed,
+                parsed,
+                failed,
+                added
+            };
         } catch (error: any) {
             console.error('❌ 扫描目录失败:', error);
-            return false;
+            return {
+                success: false,
+                canceled: false,
+                totalFiles: 0,
+                processed: 0,
+                parsed: 0,
+                failed: 0,
+                added: 0,
+                error: error instanceof Error ? error.message : String(error)
+            };
         }
     }
 

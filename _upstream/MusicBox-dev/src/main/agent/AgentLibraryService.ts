@@ -11,13 +11,17 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {ToolError, type ToolRegistry} from './ToolRegistry';
+import {AgentJobService, type AgentJobContext} from './AgentJobService';
 import type {
+    AgentJobProgress,
+    AgentJobSnapshot,
     AgentLibraryServiceDeps,
     LibraryStats,
     PlaybackTrack,
     PlaylistPlayInput,
     PlaylistPlayResolved
 } from './contracts';
+import type {DirectoryScanOptions, DirectoryScanResult} from '../controllers/LibraryController';
 import {LABEL_MOODS, LABEL_STYLES} from '../services/labels/LabelOverrideService';
 import {readMusicFolderRoots} from '../services/analysis/MusicFolderRoots';
 import type {CachedTrack, Playlist} from '../services/library/LibraryCacheManager';
@@ -43,6 +47,8 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const MAX_OFFSET = 1_000_000_000;
 const MAX_ADD_TRACKS = 500;
+/** 同步等待上限（毫秒）：超过后以运行中 job 快照返回（默认 10 分钟）。 */
+const MAX_WAIT_MS = 600_000;
 
 type AnalysisReason =
     | 'disabled'
@@ -138,14 +144,6 @@ interface GetPlaylistResult {
     missingTrackIds: string[];
 }
 
-interface AddTracksResult {
-    added: TrackSummary[];
-    existing: string[];
-    failed: Array<{path: string; error: string}>;
-    outsideRegisteredFolders: string[];
-    analysis: AnalysisTriggerSummary;
-}
-
 interface AddFolderResult {
     folderPath: string;
     registered: boolean;
@@ -175,6 +173,17 @@ interface AnalysisTriggerSummary {
     reason?: AnalysisReason;
     status?: AnalysisStatusSummary;
 }
+
+interface WaitOptions {
+    wait: boolean;
+    waitMs?: number;
+}
+
+type AnalysisLegacyResult = {started: boolean; status: AnalysisStatusSummary};
+
+type AnalysisStartOutcome =
+    | {ok: true; result: AnalysisLegacyResult}
+    | {ok: false; error: unknown};
 
 interface SearchCandidate {
     track: CachedTrack;
@@ -324,6 +333,8 @@ function assertRange(value: number | undefined, field: string, min: number, max:
 }
 
 export class AgentLibraryService {
+    /** 长任务作业表（内存态，重启丢失）；可由外部注入便于测试/共享。 */
+    readonly jobService: AgentJobService;
     /** 内存曲库是否已确认加载（LibraryCacheManager.loadCache 自身不幂等，这里只触发一次首读） */
     private cacheLoaded = false;
     private cacheLoading: Promise<void> | null = null;
@@ -332,8 +343,14 @@ export class AgentLibraryService {
     /** 本服务观察到的分析运行状态迁移，用于给出 lastFinishedAt（AnalysisStatus 本身无该字段） */
     private wasAnalysisRunning = false;
     private lastAnalysisFinishedAt: string | null = null;
+    /** analysis 作业轮询 AnalysisController.status 的间隔 */
+    private readonly analysisPollIntervalMs: number;
 
-    constructor(readonly deps: AgentLibraryServiceDeps) {}
+    constructor(readonly deps: AgentLibraryServiceDeps) {
+        this.jobService = deps.jobService ?? new AgentJobService();
+        const pollMs = deps.analysisPollIntervalMs;
+        this.analysisPollIntervalMs = typeof pollMs === 'number' && Number.isFinite(pollMs) && pollMs > 0 ? pollMs : 100;
+    }
 
     /** 向 registry 注册 library_* / analysis_* 工具（system_info 由 AgentApiController 负责） */
     registerTools(registry: ToolRegistry): void {
@@ -344,7 +361,9 @@ export class AgentLibraryService {
         registry.register('library_add_tracks', (args) => this.toolAddTracks(args));
         registry.register('library_add_folder', (args) => this.toolAddFolder(args));
         registry.register('analysis_status', () => this.toolAnalysisStatus());
-        registry.register('analysis_run', () => this.toolAnalysisRun());
+        registry.register('analysis_run', (args) => this.toolAnalysisRun(args));
+        registry.register('job_status', (args) => this.toolJobStatus(args));
+        registry.register('job_cancel', (args) => this.toolJobCancel(args));
     }
 
     /** 供 system_info 使用的计数/电台状态摘要（同步读取当前内存；未预载时触发一次后台加载） */
@@ -883,7 +902,7 @@ export class AgentLibraryService {
 
     // ── 工具：添加曲目 / 文件夹 ─────────────────────────────
 
-    private async toolAddTracks(args: Record<string, unknown>): Promise<AddTracksResult> {
+    private async toolAddTracks(args: Record<string, unknown>): Promise<unknown> {
         const rawPaths = args.paths;
         if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
             throw new ToolError('INVALID_ARGUMENT', 'paths 必须是非空字符串数组', {field: 'paths'});
@@ -901,16 +920,46 @@ export class AgentLibraryService {
             }
         }
         const analyze = readOptionalBoolean(args, 'analyze') ?? true;
-        await this.ensureReady();
+        const waitOptions = this.readWaitOptions(args);
+        return this.runWaitableJob(
+            'library_add_tracks',
+            (ctx) => this.executeAddTracks(ctx, rawPaths as string[], analyze),
+            waitOptions
+        );
+    }
 
+    /** 添加曲目任务的执行体：逐文件校验/解析/入库，支持取消（当前文件结束后停）与进度计数。 */
+    private async executeAddTracks(
+        ctx: AgentJobContext,
+        rawPaths: string[],
+        analyze: boolean
+    ): Promise<unknown> {
+        const total = rawPaths.length;
         const added: TrackSummary[] = [];
         const existing: string[] = [];
         const failed: Array<{path: string; error: string}> = [];
+        let canceled = false;
 
-        for (const rawPath of rawPaths as string[]) {
+        await this.ensureReady();
+        ctx.setPhase('adding');
+        ctx.setProgress({processed: 0, total, added: 0, existing: 0, failed: 0});
+
+        for (let index = 0; index < total; index++) {
+            if (ctx.isCancelRequested()) {
+                canceled = true;
+                break;
+            }
+            const rawPath = rawPaths[index];
             const validation = await this.validateLocalAudioFile(rawPath);
             if (!validation.ok) {
                 failed.push({path: rawPath, error: validation.error});
+                ctx.setProgress({
+                    processed: index + 1,
+                    total,
+                    added: added.length,
+                    existing: existing.length,
+                    failed: failed.length
+                });
                 continue;
             }
             const filePath = validation.filePath;
@@ -918,16 +967,37 @@ export class AgentLibraryService {
                 const metadata = await this.deps.libraryController.getTrackMetadata(filePath);
                 if (!metadata || typeof metadata !== 'object') {
                     failed.push({path: rawPath, error: '无法解析音频元数据'});
+                    ctx.setProgress({
+                        processed: index + 1,
+                        total,
+                        added: added.length,
+                        existing: existing.length,
+                        failed: failed.length
+                    });
                     continue;
                 }
                 const result = await this.deps.libraryController.addTrackToLibrary({...metadata, filePath});
                 if (!result || !result.success) {
                     failed.push({path: rawPath, error: result?.error || '添加到曲库失败'});
+                    ctx.setProgress({
+                        processed: index + 1,
+                        total,
+                        added: added.length,
+                        existing: existing.length,
+                        failed: failed.length
+                    });
                     continue;
                 }
                 if (result.isNew) {
                     if (!result.track) {
                         failed.push({path: rawPath, error: result.error || '曲目未能加入曲库（可能已被忽略）'});
+                        ctx.setProgress({
+                            processed: index + 1,
+                            total,
+                            added: added.length,
+                            existing: existing.length,
+                            failed: failed.length
+                        });
                         continue;
                     }
                     added.push(toTrackSummary(result.track));
@@ -937,11 +1007,23 @@ export class AgentLibraryService {
             } catch (error) {
                 failed.push({path: rawPath, error: errorMessage(error)});
             }
+            ctx.setProgress({
+                processed: index + 1,
+                total,
+                added: added.length,
+                existing: existing.length,
+                failed: failed.length
+            });
         }
 
         const addedPaths = added.map((item) => item.filePath);
         const roots = this.readMusicFolders().roots;
         const outsideRegisteredFolders = addedPaths.filter((filePath) => !isUnderAnyRoot(filePath, roots));
+        if (canceled || ctx.isCancelRequested()) {
+            // 取消：已完成入库的曲目保留，但不再触发分析；结果标记 canceled 便于调用方识别
+            return {added, existing, failed, outsideRegisteredFolders, canceled: true};
+        }
+        ctx.setPhase('starting_analysis');
         const analysis = await this.triggerAnalysis(analyze, addedPaths, roots);
         return {added, existing, failed, outsideRegisteredFolders, analysis};
     }
@@ -998,23 +1080,98 @@ export class AgentLibraryService {
         return resolved;
     }
 
-    private async toolAddFolder(args: Record<string, unknown>): Promise<AddFolderResult> {
+    private async toolAddFolder(args: Record<string, unknown>): Promise<unknown> {
         const rawPath = readRequiredString(args, 'path');
         const register = readOptionalBoolean(args, 'register') ?? true;
         const analyze = readOptionalBoolean(args, 'analyze') ?? true;
-        await this.ensureReady();
-
+        const waitOptions = this.readWaitOptions(args);
+        // 目录合法性在创建 job 前校验（wait:false 也立即返回 INVALID_ARGUMENT）
         const folderPath = await this.validateLocalDirectory(rawPath);
+        return this.runWaitableJob(
+            'library_add_folder',
+            (ctx) => this.executeAddFolder(ctx, folderPath, register, analyze),
+            waitOptions
+        );
+    }
+
+    /** 添加目录任务的执行体：扫描（可取消/带进度）→ 登记根目录 → 触发分析。 */
+    private async executeAddFolder(
+        ctx: AgentJobContext,
+        folderPath: string,
+        register: boolean,
+        analyze: boolean
+    ): Promise<unknown> {
+        await this.ensureReady();
         const manager = this.deps.libraryCacheManager;
         const beforePaths = new Set(manager.getAllTracks().map((track) => String(track.filePath ?? '')));
+        const countAddedTracks = (): number =>
+            manager.getAllTracks().filter((track) => !beforePaths.has(String(track.filePath ?? ''))).length;
+        const canceledFolderResult = (registered: boolean, addedCount: number, warnings?: string[]): Record<string, unknown> => {
+            const result: Record<string, unknown> = {
+                folderPath,
+                registered,
+                addedCount,
+                totalCountAfter: manager.getAllTracks().length,
+                canceled: true
+            };
+            if (warnings && warnings.length > 0) result.warnings = warnings;
+            return result;
+        };
 
-        const scanned = await this.deps.libraryController.scanDirectory(folderPath);
-        if (!scanned) {
+        if (ctx.isCancelRequested()) {
+            return canceledFolderResult(false, 0);
+        }
+
+        ctx.setPhase('discovering');
+        ctx.setProgress({processed: 0, total: 0, added: 0, existing: 0, failed: 0});
+        const scanOptions: DirectoryScanOptions = {
+            shouldCancel: () => ctx.isCancelRequested(),
+            onProgress: (progress) => {
+                ctx.setPhase(progress.phase);
+                ctx.setProgress({
+                    processed: progress.processed,
+                    total: progress.total,
+                    added: progress.added,
+                    failed: progress.failed
+                });
+            }
+        };
+        let scan: DirectoryScanResult;
+        if (typeof this.deps.libraryController.scanDirectoryWithProgress === 'function') {
+            scan = await this.deps.libraryController.scanDirectoryWithProgress(folderPath, scanOptions);
+        } else {
+            // 兼容只实现旧 scanDirectory(boolean) 的桩/旧调用方
+            ctx.setPhase('scanning');
+            const ok = await this.deps.libraryController.scanDirectory(folderPath);
+            const added = countAddedTracks();
+            scan = {
+                success: ok,
+                canceled: false,
+                totalFiles: added,
+                processed: added,
+                parsed: added,
+                failed: 0,
+                added
+            };
+            if (ok) ctx.setProgress({processed: added, total: added, added});
+        }
+        if (scan.canceled) {
+            const addedCount = countAddedTracks();
+            ctx.setProgress({processed: scan.processed, total: scan.totalFiles, added: addedCount, failed: scan.failed});
+            return canceledFolderResult(false, addedCount);
+        }
+        if (!scan.success) {
             throw new ToolError('INTERNAL', `扫描文件夹失败：${path.basename(folderPath)}（请检查目录权限或音频文件是否可读）`, {
                 folderPath
             });
         }
+        const addedAfterScan = countAddedTracks();
+        ctx.setProgress({processed: scan.processed, total: scan.totalFiles, added: addedAfterScan, failed: scan.failed});
+        if (ctx.isCancelRequested()) {
+            return canceledFolderResult(false, addedAfterScan);
+        }
 
+        ctx.setPhase('registering');
         let registered = false;
         const warnings: string[] = [];
         if (register) {
@@ -1032,6 +1189,11 @@ export class AgentLibraryService {
         const addedPaths = addedTracks
             .map((track) => String(track.filePath ?? ''))
             .filter((value) => value.length > 0);
+        ctx.setProgress({added: addedTracks.length});
+        if (ctx.isCancelRequested()) {
+            return canceledFolderResult(registered, addedTracks.length, warnings);
+        }
+        ctx.setPhase('starting_analysis');
         // 目录刚登记时已写盘；此处直接重读设置文件，使新目录立即参与「是否在根目录内」的判断
         const roots = this.readMusicFolders().roots;
         const analysis = await this.triggerAnalysis(analyze, addedPaths, roots);
@@ -1085,9 +1247,272 @@ export class AgentLibraryService {
         return this.summarizeAnalysisStatus(status);
     }
 
-    private async toolAnalysisRun(): Promise<{started: boolean; status: AnalysisStatusSummary}> {
-        const result = await this.deps.analysisController.run();
-        return {started: Boolean(result.started), status: this.summarizeAnalysisStatus(result.status)};
+    /**
+     * 触发增量分析并包装为 job。
+     * 兼容语义：wait 默认 true 时与原行为一致——只等「启动尝试完成」就立即返回 {started,status,jobId}，
+     * 分析流水线继续在后台运行并由 job_status 跟踪到终态；显式传 waitMs 时会等待 job 完成最多 waitMs。
+     * wait:false 立即返回 queued 快照。
+     */
+    private async toolAnalysisRun(args: Record<string, unknown>): Promise<unknown> {
+        const waitOptions = this.readWaitOptions(args);
+        let resolveStart!: (outcome: AnalysisStartOutcome) => void;
+        let startResolved = false;
+        const startPromise = new Promise<AnalysisStartOutcome>((resolve) => {
+            resolveStart = resolve;
+        });
+        const resolveStartOnce = (outcome: AnalysisStartOutcome): void => {
+            if (startResolved) return;
+            startResolved = true;
+            resolveStart(outcome);
+        };
+        const job = this.jobService.startJob('analysis_run', (ctx) => this.executeAnalysisJob(ctx, resolveStartOnce));
+        if (!waitOptions.wait) {
+            return this.requireJobSnapshot(job.jobId);
+        }
+        if (waitOptions.waitMs !== undefined) {
+            const waited = await this.jobService.waitForJob(job.jobId, waitOptions.waitMs);
+            if (!waited.completed) {
+                return waited.snapshot ?? this.requireJobSnapshot(job.jobId);
+            }
+            return this.resultForSettledJob(waited.snapshot, job.jobId);
+        }
+        // 默认同步兼容：只等到 run() 返回（启动尝试完成），不等整条分析流水线结束
+        const outcome = await Promise.race([
+            startPromise,
+            job.done.then(() => null)
+        ]);
+        if (outcome === null) {
+            // 排队期间即被取消（runner 未执行）：返回任务快照
+            return this.requireJobSnapshot(job.jobId);
+        }
+        if (!outcome.ok) {
+            throw this.attachJobIdToError(outcome.error, job.jobId);
+        }
+        return this.appendJobId(outcome.result, job.jobId);
+    }
+
+    /** 分析任务执行体：调用一次 analysisController.run()，启动成功后轮询状态直到流水线结束。 */
+    private async executeAnalysisJob(
+        ctx: AgentJobContext,
+        resolveStart: (outcome: AnalysisStartOutcome) => void
+    ): Promise<unknown> {
+        ctx.setPhase('starting');
+        let runResult: {started: boolean; status: AnalysisStatus};
+        try {
+            runResult = await this.deps.analysisController.run();
+        } catch (error) {
+            resolveStart({ok: false, error});
+            throw error;
+        }
+        const started = Boolean(runResult.started);
+        const startSummary = this.summarizeAnalysisStatus(runResult.status);
+        const startLegacy: AnalysisLegacyResult = {started, status: startSummary};
+        ctx.setProgress(this.analysisProgress(runResult.status));
+        if (!started) {
+            ctx.setPhase('failed');
+            ctx.fail({
+                code: 'ANALYSIS_NOT_STARTED',
+                message: '分析未启动（环境未就绪或已有分析正在运行）',
+                details: {reason: this.describeAnalysisNotStarted(runResult.status)}
+            });
+            resolveStart({ok: true, result: startLegacy});
+            return startLegacy;
+        }
+        resolveStart({ok: true, result: startLegacy});
+        if (!runResult.status.running) {
+            return this.finishAnalysisJob(ctx, runResult.status);
+        }
+        ctx.setPhase(this.analysisPhaseFromStatus(runResult.status));
+        while (true) {
+            await this.delay(this.analysisPollIntervalMs);
+            let status: AnalysisStatus;
+            try {
+                status = await this.deps.analysisController.status();
+            } catch (error) {
+                // 读取状态失败：无法继续跟踪，标记任务失败（结果保留启动摘要）
+                ctx.fail({
+                    code: 'INTERNAL',
+                    message: `读取分析状态失败：${this.sanitizeMessage(errorMessage(error))}`
+                });
+                return startLegacy;
+            }
+            ctx.setProgress(this.analysisProgress(status));
+            if (status.running) {
+                ctx.setPhase(this.analysisPhaseFromStatus(status));
+                continue;
+            }
+            return this.finishAnalysisJob(ctx, status);
+        }
+    }
+
+    /** 分析流水线结束：done/empty 视为完成，error 阶段标记失败（保留最终 status 摘要）。 */
+    private finishAnalysisJob(ctx: AgentJobContext, finalStatus: AnalysisStatus): AnalysisLegacyResult {
+        const finalSummary = this.summarizeAnalysisStatus(finalStatus);
+        ctx.setProgress(this.analysisProgress(finalStatus));
+        if (finalStatus.stage === 'error') {
+            ctx.fail({
+                code: 'ANALYSIS_FAILED',
+                message: finalSummary.error || '分析失败',
+                details: {phase: finalSummary.phase}
+            });
+        }
+        return {started: true, status: finalSummary};
+    }
+
+    private analysisProgress(status: AnalysisStatus): Partial<AgentJobProgress> {
+        const discovered = typeof status.discovered === 'number' ? status.discovered : null;
+        const pending = typeof status.pending === 'number' ? status.pending : null;
+        const skipped = typeof status.skipped === 'number' ? status.skipped : null;
+        return {
+            processed: 0,
+            total: discovered ?? 0,
+            added: 0,
+            existing: 0,
+            failed: 0,
+            skipped,
+            discovered,
+            pending
+        };
+    }
+
+    private analysisPhaseFromStatus(status: AnalysisStatus): string {
+        if (status.running) {
+            return status.stage === 'idle' ? 'starting' : status.stage;
+        }
+        return status.stage || 'completed';
+    }
+
+    private describeAnalysisNotStarted(status: AnalysisStatus): string {
+        if (status.running || status.preparing) return 'already_running';
+        if (!status.environment || status.environment.state !== 'ready') return 'environment_not_ready';
+        return 'not_started';
+    }
+
+    // ── 工具：长任务查询 / 取消 ─────────────────────────────
+
+    private async toolJobStatus(args: Record<string, unknown>): Promise<AgentJobSnapshot> {
+        const jobId = readRequiredString(args, 'jobId');
+        const snapshot = this.jobService.getJob(jobId);
+        if (!snapshot) {
+            throw new ToolError('NOT_FOUND', `任务不存在或已过期：${jobId}`, {jobId});
+        }
+        return snapshot;
+    }
+
+    private async toolJobCancel(args: Record<string, unknown>): Promise<AgentJobSnapshot> {
+        const jobId = readRequiredString(args, 'jobId');
+        const snapshot = this.jobService.cancelJob(jobId);
+        if (!snapshot) {
+            throw new ToolError('NOT_FOUND', `任务不存在或已过期：${jobId}`, {jobId});
+        }
+        return snapshot;
+    }
+
+    // ── 长任务公共辅助 ──────────────────────────────────────
+
+    private readWaitOptions(args: Record<string, unknown>): WaitOptions {
+        const wait = readOptionalBoolean(args, 'wait') ?? true;
+        const waitMs = readOptionalInteger(args, 'waitMs');
+        if (waitMs !== undefined && (waitMs < 0 || waitMs > MAX_WAIT_MS)) {
+            throw new ToolError('INVALID_ARGUMENT', `waitMs 必须在 0..${MAX_WAIT_MS} 之间`, {
+                field: 'waitMs',
+                min: 0,
+                max: MAX_WAIT_MS
+            });
+        }
+        const options: WaitOptions = {wait};
+        if (waitMs !== undefined) options.waitMs = waitMs;
+        return options;
+    }
+
+    /** 三个入口工具统一走这里：创建 job；wait:false 立即返回 queued 快照；wait:true 等待完成或 waitMs 到期。 */
+    private async runWaitableJob(
+        tool: string,
+        runner: (ctx: AgentJobContext) => Promise<unknown>,
+        waitOptions: WaitOptions
+    ): Promise<unknown> {
+        const job = this.jobService.startJob(tool, runner);
+        if (!waitOptions.wait) {
+            return this.requireJobSnapshot(job.jobId);
+        }
+        const waited = await this.jobService.waitForJob(job.jobId, waitOptions.waitMs);
+        if (!waited.completed) {
+            // waitMs 到期仍未完成：返回运行中 job 快照（不抛 TIMEOUT）
+            return waited.snapshot ?? this.requireJobSnapshot(job.jobId);
+        }
+        return this.resultForSettledJob(waited.snapshot, job.jobId);
+    }
+
+    /**
+     * 已进入终态任务的同步返回规则：
+     * - canceled：返回任务快照（带 cancelRequested/cancelNote/部分 progress/result）；
+     * - failed 且无 result：重抛结构化错误（附 jobId）；有 result（如 analysis 未启动/阶段失败）则返回旧结果形状；
+     * - completed：返回旧结果形状 + jobId（非破坏性追加）。
+     */
+    private resultForSettledJob(snapshot: AgentJobSnapshot | null, jobId: string): unknown {
+        if (!snapshot) {
+            throw new ToolError('INTERNAL', `任务状态不可用：${jobId}`, {jobId});
+        }
+        if (snapshot.status === 'canceled') {
+            return snapshot;
+        }
+        if (snapshot.status === 'failed') {
+            if (snapshot.result !== undefined) {
+                return this.appendJobId(snapshot.result, jobId);
+            }
+            throw this.rebuildJobError(snapshot, jobId);
+        }
+        if (snapshot.status === 'completed') {
+            if (snapshot.result === undefined) {
+                throw new ToolError('INTERNAL', `任务未返回结果：${jobId}`, {jobId});
+            }
+            return this.appendJobId(snapshot.result, jobId);
+        }
+        // queued/running/canceling：仅在竞态下出现，按运行中快照返回
+        return snapshot;
+    }
+
+    private requireJobSnapshot(jobId: string): AgentJobSnapshot {
+        const snapshot = this.jobService.getJob(jobId);
+        if (!snapshot) {
+            throw new ToolError('INTERNAL', `任务状态不可用：${jobId}`, {jobId});
+        }
+        return snapshot;
+    }
+
+    private appendJobId(result: unknown, jobId: string): unknown {
+        if (result !== null && typeof result === 'object' && !Array.isArray(result)) {
+            return {...(result as Record<string, unknown>), jobId};
+        }
+        return {result, jobId};
+    }
+
+    private mergeJobIdIntoDetails(details: unknown, jobId: string): unknown {
+        if (details === undefined) return {jobId};
+        if (details !== null && typeof details === 'object' && !Array.isArray(details)) {
+            return {...(details as Record<string, unknown>), jobId};
+        }
+        return {jobId, cause: details};
+    }
+
+    private attachJobIdToError(error: unknown, jobId: string): unknown {
+        if (error instanceof ToolError) {
+            return new ToolError(error.code, error.message, this.mergeJobIdIntoDetails(error.details, jobId), error.httpStatus);
+        }
+        return error;
+    }
+
+    private rebuildJobError(snapshot: AgentJobSnapshot, jobId: string): ToolError {
+        const error = snapshot.error ?? {code: 'INTERNAL', message: `任务执行失败：${snapshot.tool}`};
+        return new ToolError(
+            error.code,
+            error.message,
+            this.mergeJobIdIntoDetails(error.details, jobId)
+        );
+    }
+
+    private delay(ms: number): Promise<void> {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     /** 裁剪 AnalysisStatus：去日志/长路径/解释器路径，保留运行态、阶段、环境与进度 */

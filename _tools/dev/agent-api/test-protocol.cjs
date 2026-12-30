@@ -2,8 +2,8 @@
 
 /**
  * Agent API 协议层测试（P0）：AgentApiServer / AgentAuth / McpHandler / RestRouter（假 executor，纯 Node，无 Electron）。
- * 覆盖：24 工具、control(21)/admin(24) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
- * MCP 会话不绑定 scope、REST 24 条路由与 5 条新路由、幂等 clientRequestId、鉴权/边界。
+ * 覆盖：26 工具、control(23)/admin(26) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
+ * MCP 会话不绑定 scope、REST 26 条路由（含 5 条 P0 + 2 条 P1 job 路由）、幂等 clientRequestId、鉴权/边界。
  * 依赖：先由 run-tests.cjs 把主进程编译到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-protocol.cjs
  */
@@ -36,7 +36,9 @@ const NEW_ROUTE_KEYS = [
     'POST /api/v1/player/queue/insert-next',
     'POST /api/v1/player/queue/jump',
     'POST /api/v1/player/queue/remove',
-    'GET /api/v1/player/operation'
+    'GET /api/v1/player/operation',
+    'GET /api/v1/jobs/status',
+    'POST /api/v1/jobs/cancel'
 ];
 
 let passed = 0;
@@ -297,7 +299,7 @@ function assertToolsShape(tools) {
                 token: LEGACY_TOKEN, sessionId
             });
             assert.strictEqual(list.status, 200);
-            assert.strictEqual(list.json.result.tools.length, 24);
+            assert.strictEqual(list.json.result.tools.length, 26);
         } finally {
             legacy.server.close();
         }
@@ -330,7 +332,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp: session enforcement, notification 202, ping, tools/list (24) without requiredScope and protocol header', async () => {
+    await test('mcp: session enforcement, notification 202, ping, tools/list (26) without requiredScope and protocol header', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -353,12 +355,12 @@ function assertToolsShape(tools) {
             const list = await mcp(port, {jsonrpc: '2.0', id: 8, method: 'tools/list'}, {sessionId});
             assert.strictEqual(list.status, 200);
             const tools = list.json.result.tools;
-            assert.strictEqual(TOOL_DEFINITIONS.length, 24);
-            assert.strictEqual(tools.length, 24);
+            assert.strictEqual(TOOL_DEFINITIONS.length, 26);
+            assert.strictEqual(tools.length, 26);
             assert.deepStrictEqual(tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             // registry.list() 内部带 requiredScope；对外 MCP 响应只含 4 个标准字段
             const internal = started.registry.list();
-            assert.strictEqual(internal.length, 24);
+            assert.strictEqual(internal.length, 26);
             assert.ok(internal.every(tool => tool.requiredScope === 'control' || tool.requiredScope === 'admin'));
             assertToolsShape(tools);
 
@@ -386,7 +388,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp scope: control sees 21, admin 24, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
+    await test('mcp scope: control sees 23, admin 26, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -396,7 +398,7 @@ function assertToolsShape(tools) {
                 sessionId: adminSession, token: TOKENS.admin
             });
             assert.strictEqual(adminList.status, 200);
-            assert.strictEqual(adminList.json.result.tools.length, 24);
+            assert.strictEqual(adminList.json.result.tools.length, 26);
             assert.deepStrictEqual(adminList.json.result.tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             assertToolsShape(adminList.json.result.tools);
 
@@ -405,7 +407,7 @@ function assertToolsShape(tools) {
                 sessionId: controlSession, token: TOKENS.control
             });
             assert.strictEqual(controlList.status, 200);
-            assert.strictEqual(controlList.json.result.tools.length, 21);
+            assert.strictEqual(controlList.json.result.tools.length, 23);
             const controlNames = controlList.json.result.tools.map(tool => tool.name);
             assert.deepStrictEqual(controlNames, CONTROL_TOOL_NAMES);
             for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
@@ -413,21 +415,21 @@ function assertToolsShape(tools) {
             }
             assertToolsShape(controlList.json.result.tools);
 
-            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（21）
+            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（23）
             const mixedList = await mcp(port, {jsonrpc: '2.0', id: 4, method: 'tools/list'}, {
                 sessionId: adminSession, token: TOKENS.control
             });
             assert.strictEqual(mixedList.status, 200);
-            assert.strictEqual(mixedList.json.result.tools.length, 21);
+            assert.strictEqual(mixedList.json.result.tools.length, 23);
             const mixedAdminList = await mcp(port, {jsonrpc: '2.0', id: 5, method: 'tools/list'}, {
                 sessionId: controlSession, token: TOKENS.admin
             });
             assert.strictEqual(mixedAdminList.status, 200);
-            assert.strictEqual(mixedAdminList.json.result.tools.length, 24);
+            assert.strictEqual(mixedAdminList.json.result.tools.length, 26);
 
             // registry.list(scope)
-            assert.strictEqual(started.registry.list('control').length, 21);
-            assert.strictEqual(started.registry.list('admin').length, 24);
+            assert.strictEqual(started.registry.list('control').length, 23);
+            assert.strictEqual(started.registry.list('admin').length, 26);
             assert.ok(started.registry.list('control').every(tool => tool.requiredScope === 'control'));
             assert.deepStrictEqual(started.registry.list('control').map(tool => tool.name), CONTROL_TOOL_NAMES);
 
@@ -594,6 +596,12 @@ function assertToolsShape(tools) {
             await expectInvalid('playlist_play', {tracks: ['a'], persistExplore: 'yes'}, 'persistExplore type');
             await expectInvalid('playlist_play', {tracks: ['a'], explore: 1.5}, 'explore range');
             await expectInvalid('analysis_run', {clientRequestId: 'x'.repeat(129)}, 'analysis_run long clientRequestId');
+            await expectInvalid('analysis_run', {wait: 'yes'}, 'analysis_run wait type');
+            await expectInvalid('library_add_folder', {path: 'C:\\Music', waitMs: -1}, 'add_folder waitMs < 0');
+            await expectInvalid('library_add_tracks', {paths: ['C:\\a.mp3'], waitMs: 600001}, 'add_tracks waitMs > 600000');
+            await expectInvalid('job_status', {}, 'job_status missing jobId');
+            await expectInvalid('job_status', {jobId: ''}, 'job_status empty jobId');
+            await expectInvalid('job_cancel', {}, 'job_cancel missing jobId');
 
             // 写工具带合法 clientRequestId 成功且 handler 不见该参数
             const insertOk = await call('playback_insert_next', {tracks: ['a', 'b'], clientRequestId: 'insert-1'});
@@ -690,11 +698,11 @@ function assertToolsShape(tools) {
     });
 
     // ---------------------------------------------------------------- REST
-    await test('rest: all 24 routes cover 24 tools, with query coercion, body passthrough and 5 new P0 routes', async () => {
-        assert.strictEqual(TOOL_DEFINITIONS.length, 24);
-        assert.strictEqual(AGENT_REST_ROUTES.length, 24);
+    await test('rest: all 26 routes cover 26 tools, with query coercion, body passthrough and 5 P0 + 2 P1 job routes', async () => {
+        assert.strictEqual(TOOL_DEFINITIONS.length, 26);
+        assert.strictEqual(AGENT_REST_ROUTES.length, 26);
         const routeKeys = AGENT_REST_ROUTES.map(route => `${route.method} ${route.path}`);
-        assert.strictEqual(new Set(routeKeys).size, 24);
+        assert.strictEqual(new Set(routeKeys).size, 26);
         assert.deepStrictEqual(
             AGENT_REST_ROUTES.map(route => route.tool).sort(),
             TOOL_DEFINITIONS.map(tool => tool.name).sort()
@@ -808,6 +816,26 @@ function assertToolsShape(tools) {
             assert.strictEqual(operation.json.data.status, 'completed');
             assert.deepStrictEqual(operation.json.data.echo, {operationId: 'op-123'});
 
+            // P1 长任务路由
+            const jobStatus = await api(port, 'GET', '/api/v1/jobs/status?jobId=job-123');
+            assert.strictEqual(jobStatus.status, 200, jobStatus.text);
+            assert.strictEqual(jobStatus.json.data.jobId, 'job-123');
+            assert.deepStrictEqual(jobStatus.json.data.echo, {jobId: 'job-123'});
+            const jobCancel = await api(port, 'POST', '/api/v1/jobs/cancel', {body: {jobId: 'job-123'}});
+            assert.strictEqual(jobCancel.status, 200, jobCancel.text);
+            assert.strictEqual(jobCancel.json.data.status, 'canceling');
+            assert.strictEqual(jobCancel.json.data.cancelRequested, true);
+            assert.deepStrictEqual(jobCancel.json.data.echo, {jobId: 'job-123'});
+            const missingJobStatus = await api(port, 'GET', '/api/v1/jobs/status');
+            assert.strictEqual(missingJobStatus.status, 400);
+            assert.strictEqual(missingJobStatus.json.error.code, 'INVALID_ARGUMENT');
+            const missingJobCancel = await api(port, 'POST', '/api/v1/jobs/cancel', {body: {}});
+            assert.strictEqual(missingJobCancel.status, 400);
+            assert.strictEqual(missingJobCancel.json.error.code, 'INVALID_ARGUMENT');
+            const wrongMethodJobStatus = await api(port, 'POST', '/api/v1/jobs/status', {body: {jobId: 'x'}});
+            assert.strictEqual(wrongMethodJobStatus.status, 405);
+            assert.strictEqual(wrongMethodJobStatus.headers.get('allow'), 'GET');
+
             const missingTarget = await api(port, 'POST', '/api/v1/player/queue/jump', {body: {}});
             assert.strictEqual(missingTarget.status, 400);
             assert.strictEqual(missingTarget.json.error.code, 'INVALID_ARGUMENT');
@@ -861,7 +889,9 @@ function assertToolsShape(tools) {
                 ['POST', '/api/v1/player/queue/insert-next', {tracks: ['a']}],
                 ['POST', '/api/v1/player/queue/jump', {target: 0}],
                 ['POST', '/api/v1/player/queue/remove', {target: 0}],
-                ['GET', '/api/v1/player/operation?operationId=op-1', undefined]
+                ['GET', '/api/v1/player/operation?operationId=op-1', undefined],
+                ['GET', '/api/v1/jobs/status?jobId=job-1', undefined],
+                ['POST', '/api/v1/jobs/cancel', {jobId: 'job-1'}]
             ]) {
                 const normal = await api(port, method, route, {token: TOKENS.control, body});
                 assert.strictEqual(normal.status, 200, `control ${method} ${route}: ${normal.status} ${normal.text}`);

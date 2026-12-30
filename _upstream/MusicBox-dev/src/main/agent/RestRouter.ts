@@ -26,6 +26,8 @@ export const AGENT_REST_ROUTES: readonly ToolRoute[] = [
     {method: 'POST', path: '/api/v1/library/folders', tool: 'library_add_folder'},
     {method: 'GET', path: '/api/v1/analysis/status', tool: 'analysis_status'},
     {method: 'POST', path: '/api/v1/analysis/run', tool: 'analysis_run'},
+    {method: 'GET', path: '/api/v1/jobs/status', tool: 'job_status'},
+    {method: 'POST', path: '/api/v1/jobs/cancel', tool: 'job_cancel'},
     {method: 'POST', path: '/api/v1/player/playlist', tool: 'playlist_play'},
     {method: 'GET', path: '/api/v1/player/state', tool: 'playback_get_state'},
     {method: 'POST', path: '/api/v1/player/play', tool: 'playback_play'},
