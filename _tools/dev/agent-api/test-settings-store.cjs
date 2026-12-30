@@ -13,7 +13,13 @@ const {WORK_DIR, agentModule} = require(path.join(__dirname, '_paths.cjs'));
 
 const {AgentSettingsStore, AGENT_API_DEFAULT_PORT} = agentModule('AgentSettingsStore');
 const {AgentDiscovery, AGENT_API_INFO_FILE} = agentModule('AgentDiscovery');
-const {AgentAuth, LOOPBACK_HOST} = agentModule('AgentAuth');
+const {
+    AgentAuth,
+    LOOPBACK_HOST,
+    buildGraceHeaders,
+    TOKEN_GRACE_HEADER_REMAINING,
+    TOKEN_GRACE_HEADER_EXPIRES_AT
+} = agentModule('AgentAuth');
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const CONTROL = 'c'.repeat(43);
@@ -137,6 +143,110 @@ function bearer(token) {
         assert.deepStrictEqual(new AgentSettingsStore(dir).load().tokens, afterAdmin.tokens);
     });
 
+    await test('settings: rotateToken grace persists old token + expiry, prunes after expiry, 0 clears grace', () => {
+        const dir = freshDir();
+        let nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+        const store = new AgentSettingsStore(dir, {now: () => new Date(nowMs)});
+        const before = store.load();
+        assert.strictEqual(before.grace, undefined, 'default record has no grace field');
+
+        const withGrace = store.rotateToken('control', {graceSeconds: 300});
+        assert.notStrictEqual(withGrace.tokens.control, before.tokens.control);
+        assert.strictEqual(withGrace.tokens.admin, before.tokens.admin);
+        assert.deepStrictEqual(withGrace.grace, {
+            control: {
+                token: before.tokens.control,
+                rotatedAt: '2026-12-30T12:00:00.000Z',
+                expiresAt: '2026-12-30T12:05:00.000Z'
+            }
+        });
+        let onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.deepStrictEqual(onDisk.grace, withGrace.grace);
+        assert.strictEqual(onDisk.grace.control.token, before.tokens.control, 'old token persisted only in config');
+
+        // update 保留宽限记录
+        const updated = store.update({port: 40999});
+        assert.deepStrictEqual(updated.grace, withGrace.grace);
+
+        // 宽限期内重新加载保留宽限；admin 轮换（数字形式 60 秒）不影响 control 宽限
+        nowMs = Date.parse('2026-12-30T12:01:00.000Z');
+        const reloaded = new AgentSettingsStore(dir, {now: () => new Date(nowMs)}).load();
+        assert.deepStrictEqual(reloaded.grace, withGrace.grace);
+        const adminGrace = store.rotateToken('admin', 60);
+        assert.deepStrictEqual(adminGrace.grace.control, withGrace.grace.control);
+        assert.strictEqual(adminGrace.grace.admin.token, before.tokens.admin);
+        assert.strictEqual(adminGrace.grace.admin.expiresAt, '2026-12-30T12:02:00.000Z');
+
+        // 默认（无 grace）再次轮换 control：清除 control 宽限，保留 admin 宽限
+        const oldControl2 = adminGrace.tokens.control;
+        const cleared = store.rotateToken('control');
+        assert.strictEqual(cleared.grace.control, undefined);
+        assert.strictEqual(cleared.grace.admin.token, before.tokens.admin);
+        assert.notStrictEqual(cleared.tokens.control, oldControl2);
+
+        // 带宽限再次轮换 control：宽限记录替换为刚被换下的令牌（旧旧令牌不再保留）
+        const regrace = store.rotateToken('control', {graceSeconds: 30});
+        assert.strictEqual(regrace.grace.control.token, cleared.tokens.control);
+        assert.strictEqual(regrace.grace.control.expiresAt, '2026-12-30T12:01:30.000Z');
+
+        // 到期清理：12:01:31 时 control 宽限过期（admin 仍有效），只清理 control
+        nowMs = Date.parse('2026-12-30T12:01:31.000Z');
+        const partial = new AgentSettingsStore(dir, {now: () => new Date(nowMs)}).load();
+        assert.strictEqual(partial.grace.control, undefined);
+        assert.strictEqual(partial.grace.admin.token, before.tokens.admin);
+        onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.strictEqual(onDisk.grace.control, undefined);
+        assert.strictEqual(onDisk.grace.admin.token, before.tokens.admin);
+
+        // 到期边界：12:02:00 整 admin 宽限过期，grace 字段整体移除并落盘
+        nowMs = Date.parse('2026-12-30T12:02:00.000Z');
+        const pruned = new AgentSettingsStore(dir, {now: () => new Date(nowMs)}).load();
+        assert.strictEqual(pruned.grace, undefined);
+        onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
+        assert.strictEqual(onDisk.grace, undefined);
+        assert.strictEqual(onDisk.tokens.control, regrace.tokens.control);
+        assert.strictEqual(onDisk.tokens.admin, adminGrace.tokens.admin);
+    });
+
+    await test('settings: rotateToken rejects invalid graceSeconds without rotating; 0/{} allowed', () => {
+        const dir = freshDir();
+        const store = new AgentSettingsStore(dir);
+        const before = store.load();
+        for (const bad of [-1, 3601, 1.5, NaN, Infinity, '300', null, true, [], {graceSeconds: -1}, {graceSeconds: 'x'}, {graceSeconds: 1.5}]) {
+            assert.throws(() => store.rotateToken('control', bad), `grace ${String(bad)} should be rejected`);
+        }
+        assert.deepStrictEqual(store.load().tokens, before.tokens);
+        assert.strictEqual(store.rotateToken('control', 0).grace, undefined);
+        assert.strictEqual(store.rotateToken('control', {}).grace, undefined);
+        assert.strictEqual(store.rotateToken('control', {graceSeconds: 0}).grace, undefined);
+        assert.strictEqual(store.rotateToken('control', {graceSeconds: undefined}).grace, undefined);
+        const maxGrace = store.rotateToken('control', {graceSeconds: 3600});
+        assert.ok(maxGrace.grace.control);
+    });
+
+    await test('settings: hand-written v2 record with valid grace loads without .bak', () => {
+        const dir = freshDir();
+        const record = {
+            version: 2,
+            enabled: true,
+            port: 39821,
+            tokens: {control: CONTROL, admin: ADMIN},
+            grace: {
+                admin: {
+                    token: 'o'.repeat(43),
+                    rotatedAt: '2026-12-30T12:00:00.000Z',
+                    expiresAt: '2026-12-30T12:05:00.000Z'
+                }
+            },
+            createdAt: '2026-12-30T00:00:00.000Z',
+            updatedAt: '2026-12-30T12:00:00.000Z'
+        };
+        fs.writeFileSync(path.join(dir, 'agent-api-settings.json'), JSON.stringify(record), 'utf8');
+        const loaded = new AgentSettingsStore(dir, {now: () => new Date('2026-12-30T12:01:00.000Z')}).load();
+        assert.deepStrictEqual(loaded, record);
+        assert.ok(!fs.existsSync(path.join(dir, 'agent-api-settings.json.bak')));
+    });
+
     await test('settings: v1 record migrates to v2 (old token kept as admin, new distinct control generated)', () => {
         const dir = freshDir();
         const oldToken = 'A'.repeat(43);
@@ -226,6 +336,24 @@ function bearer(token) {
             assert.notDeepStrictEqual(fallback.tokens, badTokens);
             assert.ok(fs.existsSync(`${badStore.filePath}.bak`));
         }
+
+        // v2 的 grace 字段非法（旧令牌格式/时间非法）→ 备份并回退默认
+        const badGraceDir = freshDir();
+        const badGraceStore = new AgentSettingsStore(badGraceDir);
+        const goodTokens = {control: 'c'.repeat(43), admin: 'a'.repeat(43)};
+        fs.writeFileSync(badGraceStore.filePath, JSON.stringify({
+            version: 2,
+            enabled: true,
+            port: 39821,
+            tokens: goodTokens,
+            grace: {control: {token: 'short', rotatedAt: 'x', expiresAt: 'y'}},
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z'
+        }), 'utf8');
+        const badGraceFallback = badGraceStore.load();
+        assert.strictEqual(badGraceFallback.grace, undefined);
+        assert.notDeepStrictEqual(badGraceFallback.tokens, goodTokens);
+        assert.ok(fs.existsSync(`${badGraceStore.filePath}.bak`));
     });
 
     await test('discovery: atomic write / read / fields and no token', () => {
@@ -338,6 +466,84 @@ function bearer(token) {
         assert.strictEqual(auth.verify(fakeReq(bearer(newControl)), 39821).status, 401);
         assert.strictEqual(auth.verify(fakeReq(bearer(newAdmin)), 39821).status, 401);
         assert.deepStrictEqual(auth.verify(fakeReq(bearer(legacyToken)), 39821), {ok: true, scope: 'admin'});
+    });
+
+    await test('auth: grace tokens keep original scope + grace info until expiry; headers; setTokens/setToken clear', () => {
+        const oldControl = 'o'.repeat(43);
+        const oldAdmin = 'p'.repeat(43);
+        let nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+        const auth = new AgentAuth({control: CONTROL, admin: ADMIN}, {
+            grace: {
+                control: {token: oldControl, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'},
+                admin: {token: oldAdmin, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:10:00.000Z'}
+            },
+            now: () => new Date(nowMs)
+        });
+
+        const controlGrace = auth.verify(fakeReq(bearer(oldControl)), 39821);
+        assert.deepStrictEqual(controlGrace, {
+            ok: true,
+            scope: 'control',
+            grace: {scope: 'control', expiresAt: '2026-12-30T12:05:00.000Z', remainingSeconds: 300}
+        });
+        assert.deepStrictEqual(buildGraceHeaders(controlGrace.grace), {
+            [TOKEN_GRACE_HEADER_REMAINING]: '300',
+            [TOKEN_GRACE_HEADER_EXPIRES_AT]: '2026-12-30T12:05:00.000Z'
+        });
+        const adminGrace = auth.verify(fakeReq(bearer(oldAdmin)), 39821);
+        assert.deepStrictEqual(adminGrace, {
+            ok: true,
+            scope: 'admin',
+            grace: {scope: 'admin', expiresAt: '2026-12-30T12:10:00.000Z', remainingSeconds: 600}
+        });
+        // 当前令牌不带宽限标记
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(ADMIN)), 39821), {ok: true, scope: 'admin'});
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(CONTROL)), 39821), {ok: true, scope: 'control'});
+        assert.strictEqual(auth.verify(fakeReq(bearer('x'.repeat(43))), 39821).status, 401);
+
+        // 到期前 1ms 剩余秒数向上取整为 1
+        nowMs = Date.parse('2026-12-30T12:04:59.999Z');
+        const almost = auth.verify(fakeReq(bearer(oldControl)), 39821);
+        assert.strictEqual(almost.ok, true);
+        assert.strictEqual(almost.grace.remainingSeconds, 1);
+
+        // 到期整点严格 401；另一 scope 的宽限不受影响
+        nowMs = Date.parse('2026-12-30T12:05:00.000Z');
+        assert.strictEqual(auth.verify(fakeReq(bearer(oldControl)), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer(oldAdmin)), 39821).ok, true);
+        nowMs = Date.parse('2026-12-30T12:10:00.000Z');
+        assert.strictEqual(auth.verify(fakeReq(bearer(oldAdmin)), 39821).status, 401);
+
+        // setTokens 带 grace 生效；不带 grace 清空旧宽限
+        const newControl = 'n'.repeat(43);
+        const newAdmin = 'm'.repeat(43);
+        nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+        auth.setTokens({control: newControl, admin: newAdmin}, {
+            control: {token: CONTROL, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'}
+        });
+        const afterSet = auth.verify(fakeReq(bearer(CONTROL)), 39821);
+        assert.strictEqual(afterSet.ok, true);
+        assert.strictEqual(afterSet.scope, 'control');
+        assert.strictEqual(afterSet.grace.remainingSeconds, 300);
+        assert.strictEqual(auth.verify(fakeReq(bearer(oldControl)), 39821).status, 401);
+        assert.strictEqual(auth.verify(fakeReq(bearer(oldAdmin)), 39821).status, 401);
+        auth.setTokens({control: newControl, admin: newAdmin});
+        assert.strictEqual(auth.verify(fakeReq(bearer(CONTROL)), 39821).status, 401);
+
+        // 旧单令牌 setToken 清空宽限
+        auth.setTokens({control: newControl, admin: newAdmin}, {
+            control: {token: CONTROL, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'}
+        });
+        auth.setToken(newAdmin);
+        assert.strictEqual(auth.verify(fakeReq(bearer(CONTROL)), 39821).status, 401);
+        assert.deepStrictEqual(auth.verify(fakeReq(bearer(newAdmin)), 39821), {ok: true, scope: 'admin'});
+
+        // 构造时已过期的宽限记录被忽略
+        const expiredAuth = new AgentAuth({control: newControl, admin: newAdmin}, {
+            grace: {control: {token: CONTROL, rotatedAt: '2026-12-30T11:00:00.000Z', expiresAt: '2026-12-30T11:05:00.000Z'}},
+            now: () => new Date('2026-12-30T12:00:00.000Z')
+        });
+        assert.strictEqual(expiredAuth.verify(fakeReq(bearer(CONTROL)), 39821).status, 401);
     });
 
     fs.rmSync(tmpRoot, {recursive: true, force: true});

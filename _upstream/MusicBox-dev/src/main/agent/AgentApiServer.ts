@@ -11,12 +11,12 @@
 
 import * as http from 'http';
 import type {Socket} from 'net';
-import {AgentAuth, LOOPBACK_HOST} from './AgentAuth';
+import {AgentAuth, buildGraceHeaders, LOOPBACK_HOST} from './AgentAuth';
 import {McpHandler} from './McpHandler';
 import type {RestHttpResult} from './RestRouter';
 import {RestRouter} from './RestRouter';
 import type {ToolRegistry} from './ToolRegistry';
-import type {AgentApiTokens, AgentTokenScope} from './contracts';
+import type {AgentApiTokens, AgentTokenGraceMap, AgentTokenScope} from './contracts';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -26,6 +26,10 @@ export interface AgentApiServerOptions {
     token?: string;
     /** 双令牌（control / admin），优先于 token */
     tokens?: AgentApiTokens;
+    /** 轮换宽限记录（可选；宽限期内旧令牌仍可认证，响应带宽限响应头） */
+    grace?: AgentTokenGraceMap;
+    /** 时钟注入（测试用；默认系统时间） */
+    now?: () => Date;
     appVersion: string;
     mcpHandler?: McpHandler;
     restRouter?: RestRouter;
@@ -73,9 +77,9 @@ export class AgentApiServer {
         if (options.auth) {
             this.auth = options.auth;
         } else if (options.tokens) {
-            this.auth = new AgentAuth(options.tokens);
+            this.auth = new AgentAuth(options.tokens, {grace: options.grace, now: options.now});
         } else if (typeof options.token === 'string') {
-            this.auth = new AgentAuth(options.token);
+            this.auth = new AgentAuth(options.token, {grace: options.grace, now: options.now});
         } else {
             throw new Error('AgentApiServer requires token or tokens');
         }
@@ -110,8 +114,9 @@ export class AgentApiServer {
         this.auth.setToken(token);
     }
 
-    setTokens(tokens: AgentApiTokens): void {
-        this.auth.setTokens(tokens);
+    /** 更新双令牌与宽限记录；未传 grace 时清空宽限（旧令牌立即失效） */
+    setTokens(tokens: AgentApiTokens, grace?: AgentTokenGraceMap): void {
+        this.auth.setTokens(tokens, grace);
     }
 
     /**
@@ -208,6 +213,12 @@ export class AgentApiServer {
                     : envelope(auth.code ?? 'UNAUTHORIZED', auth.message ?? 'Unauthorized');
                 this.sendJson(res, status, body, auth.headers);
                 return;
+            }
+            if (auth.grace) {
+                // 宽限期旧令牌：所有成功认证的响应都带剩余时间与到期时间，提示客户端尽快换新令牌
+                for (const [name, value] of Object.entries(buildGraceHeaders(auth.grace))) {
+                    res.setHeader(name, value);
+                }
             }
 
             if (isMcpRoute) {

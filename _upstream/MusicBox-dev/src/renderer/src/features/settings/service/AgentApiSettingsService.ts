@@ -8,6 +8,14 @@
 /** 令牌权限级别（与主进程 agent/contracts.ts 的 AgentTokenScope 对齐） */
 export type AgentTokenScope = 'control' | 'admin';
 
+/** 令牌轮换宽限状态（与主进程 agent/contracts.ts 的 AgentTokenGraceStatus 对齐；不含旧令牌） */
+export interface AgentTokenGraceStatus {
+    scope: AgentTokenScope;
+    rotatedAt: string;
+    expiresAt: string;
+    remainingSeconds: number;
+}
+
 /** 设置页 IPC 返回的完整视图（字段与 src/main/agent/contracts.ts 的 AgentApiSettingsView 对齐） */
 export interface AgentApiSettingsView {
     enabled: boolean;
@@ -18,6 +26,8 @@ export interface AgentApiSettingsView {
     restBase: string | null;
     controlToken: string;
     adminToken: string;
+    /** 当前处于宽限期的旧令牌状态（不含旧令牌）；无宽限期时为空数组 */
+    tokenGrace?: AgentTokenGraceStatus[];
     /** 审计日志文件路径（<userData>/agent-audit.jsonl） */
     auditFile: string;
     error?: string;
@@ -51,7 +61,7 @@ export interface AgentApiSettingsPatch {
 interface AgentApiNamespace {
     getSettings(): Promise<AgentApiSettingsView>;
     updateSettings(patch: AgentApiSettingsPatch): Promise<AgentApiSettingsView>;
-    rotateToken(scope: AgentTokenScope): Promise<AgentApiSettingsView>;
+    rotateToken(scope: AgentTokenScope, graceSeconds?: number): Promise<AgentApiSettingsView>;
     getAudit(limit?: number): Promise<AgentAuditEntry[]>;
 }
 
@@ -101,10 +111,12 @@ class AgentApiSettingsService {
         return await agentApi.updateSettings(patch);
     }
 
-    async rotateToken(scope: AgentTokenScope): Promise<AgentApiSettingsView | null> {
+    async rotateToken(scope: AgentTokenScope, graceSeconds?: number): Promise<AgentApiSettingsView | null> {
         const agentApi = getAgentApi();
         if (!agentApi) return null;
-        return await agentApi.rotateToken(scope);
+        return graceSeconds === undefined
+            ? await agentApi.rotateToken(scope)
+            : await agentApi.rotateToken(scope, graceSeconds);
     }
 
     async getAudit(limit?: number): Promise<AgentAuditEntry[] | null> {

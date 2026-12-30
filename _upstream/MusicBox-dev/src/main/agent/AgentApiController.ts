@@ -19,13 +19,19 @@ import {AgentDiscovery} from './AgentDiscovery';
 import {AgentJobService} from './AgentJobService';
 import {AgentLibraryService} from './AgentLibraryService';
 import {normalizeTrackAssets} from './libraryTrackAssets';
-import {AGENT_API_DEFAULT_PORT, AgentSettingsStore} from './AgentSettingsStore';
+import {
+    AGENT_API_DEFAULT_PORT,
+    AGENT_TOKEN_SCOPES,
+    AgentSettingsStore,
+    parseAgentTokenGraceSeconds
+} from './AgentSettingsStore';
 import {ToolError, ToolRegistry, type ToolCallBeforeInfo} from './ToolRegistry';
 import {isContentId, normalizeContentId} from '../services/library/contentId';
 import type {
     AgentApiSettingsRecord,
     AgentApiSettingsView,
     AgentAuditEntry,
+    AgentTokenGraceStatus,
     AgentTokenScope,
     AgentBridgeRequestOptions,
     LibraryStats,
@@ -81,6 +87,8 @@ export interface AgentApiControllerOptions {
     libraryController: LibraryController;
     settingsController: SettingsController;
     analysisController: AnalysisController;
+    /** 时钟注入（测试用；默认系统时间，传递给配置存储与鉴权） */
+    now?: () => Date;
 }
 
 function normalizePath(value: string): string {
@@ -126,6 +134,7 @@ export class AgentApiController extends BaseController {
     private readonly libraryService: AgentLibraryService;
     private readonly bridge: AgentBridge;
     private readonly appVersion: string;
+    private readonly now: () => Date;
     private server: AgentApiServer | null = null;
     private settings: AgentApiSettingsRecord | null = null;
     private lastError: string | null = null;
@@ -137,7 +146,8 @@ export class AgentApiController extends BaseController {
     constructor(options: AgentApiControllerOptions) {
         super();
         this.appVersion = options.appVersion;
-        this.store = new AgentSettingsStore(options.userDataDir);
+        this.now = options.now ?? (() => new Date());
+        this.store = new AgentSettingsStore(options.userDataDir, {now: this.now});
         this.discovery = new AgentDiscovery(options.userDataDir);
         this.auditLogger = new AgentAuditLogger(options.userDataDir);
         this.registry = new ToolRegistry({
@@ -256,23 +266,36 @@ export class AgentApiController extends BaseController {
         });
     }
 
+    /**
+     * 轮换令牌（IPC）。
+     * 兼容旧调用：`rotateToken('control')` / `rotateToken({scope:'admin'})` 默认立即失效；
+     * 新调用可带宽限期：`rotateToken({scope:'control', graceSeconds:300})` 或 `rotateToken('control', {graceSeconds:300})`。
+     */
     @IpcHandle('agentApi:rotateToken')
-    async rotateToken(scope: unknown): Promise<AgentApiSettingsView> {
-        const target = isRecord(scope) && 'scope' in scope ? scope.scope : scope;
+    async rotateToken(scope: unknown, options?: unknown): Promise<AgentApiSettingsView> {
+        const argRecord = isRecord(scope) ? scope : null;
+        const target = argRecord && 'scope' in argRecord ? argRecord.scope : scope;
         if (target !== 'control' && target !== 'admin') {
             return {...this.buildView(), error: 'Token scope must be control or admin'};
         }
         const targetScope: AgentTokenScope = target;
+        let graceSeconds: number;
+        try {
+            const graceInput = argRecord && argRecord.graceSeconds !== undefined ? argRecord.graceSeconds : options;
+            graceSeconds = parseAgentTokenGraceSeconds(graceInput);
+        } catch (error) {
+            return {...this.buildView(), error: describeError(error)};
+        }
         return this.enqueue(async () => {
             let rotated: AgentApiSettingsRecord;
             try {
-                rotated = this.store.rotateToken(targetScope);
+                rotated = this.store.rotateToken(targetScope, {graceSeconds});
             } catch (error) {
                 return {...this.buildView(), error: describeError(error)};
             }
             this.settings = rotated;
             if (this.server) {
-                this.server.setTokens(rotated.tokens);
+                this.server.setTokens(rotated.tokens, rotated.grace);
             }
             return this.buildView();
         });
@@ -746,6 +769,8 @@ export class AgentApiController extends BaseController {
         const server = new AgentApiServer({
             registry: this.registry,
             tokens: settings.tokens,
+            grace: settings.grace,
+            now: this.now,
             appVersion: this.appVersion
         });
 
@@ -825,6 +850,7 @@ export class AgentApiController extends BaseController {
         const actualPort = running ? this.server?.actualPort ?? null : null;
         const baseUrl = actualPort !== null ? `http://${LOOPBACK_HOST}:${actualPort}` : null;
         const tokens = settings?.tokens;
+        const tokenGrace = this.collectTokenGrace(settings);
         const view: AgentApiSettingsView = {
             enabled: settings?.enabled ?? false,
             port: settings?.port ?? AGENT_API_DEFAULT_PORT,
@@ -834,12 +860,33 @@ export class AgentApiController extends BaseController {
             restBase: baseUrl ? `${baseUrl}/api/v1` : null,
             controlToken: tokens?.control ?? '',
             adminToken: tokens?.admin ?? '',
+            tokenGrace,
             auditFile: this.auditLogger.filePath
         };
         if (this.lastError) {
             view.error = this.lastError;
         }
         return view;
+    }
+
+    /** 当前仍处于宽限期的旧令牌状态（仅 scope/时间，绝不含旧令牌本身） */
+    private collectTokenGrace(settings: AgentApiSettingsRecord | null): AgentTokenGraceStatus[] {
+        if (!settings?.grace) return [];
+        const nowMs = this.now().getTime();
+        const statuses: AgentTokenGraceStatus[] = [];
+        for (const scope of AGENT_TOKEN_SCOPES) {
+            const entry = settings.grace[scope];
+            if (!entry) continue;
+            const expiresAtMs = Date.parse(entry.expiresAt);
+            if (Number.isNaN(expiresAtMs) || expiresAtMs <= nowMs) continue;
+            statuses.push({
+                scope,
+                rotatedAt: entry.rotatedAt,
+                expiresAt: entry.expiresAt,
+                remainingSeconds: Math.max(1, Math.ceil((expiresAtMs - nowMs) / 1000))
+            });
+        }
+        return statuses;
     }
 
     private enqueue<T>(task: () => Promise<T>): Promise<T> {

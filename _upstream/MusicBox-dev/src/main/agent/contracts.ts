@@ -124,6 +124,34 @@ export interface AgentApiTokens {
 }
 
 /**
+ * 单个权限级别令牌轮换后的宽限记录（仅存于配置文件，不写入日志/审计/发现文件）。
+ * 宽限期内旧令牌仍可认证，到期后严格 401。
+ */
+export interface AgentTokenGraceRecord {
+    /** 被替换的旧令牌（仅持久化在 agent-api-settings.json） */
+    token: string;
+    /** 轮换发生时间（ISO） */
+    rotatedAt: string;
+    /** 旧令牌失效时间（ISO） */
+    expiresAt: string;
+}
+
+/** 两枚令牌各自的宽限记录（可选；仅对应 scope 在宽限期内时存在）。 */
+export interface AgentTokenGraceMap {
+    control?: AgentTokenGraceRecord;
+    admin?: AgentTokenGraceRecord;
+}
+
+/** 设置页展示的宽限状态（绝不含旧令牌本身）。 */
+export interface AgentTokenGraceStatus {
+    scope: AgentTokenScope;
+    rotatedAt: string;
+    expiresAt: string;
+    /** 距失效的剩余秒数（向上取整，>= 0） */
+    remainingSeconds: number;
+}
+
+/**
  * 持久化配置 `agent-api-settings.json` 的结构（version 2）。
  * 旧 version 1（单个 `token`）在 `AgentSettingsStore.load()` 中迁移：
  * 旧令牌沿用为 admin，另生成一枚新的 control 令牌。
@@ -133,6 +161,8 @@ export interface AgentApiSettingsRecord {
     enabled: boolean;
     port: number;
     tokens: AgentApiTokens;
+    /** 可选（v2 向后兼容）：轮换宽限记录；没有宽限期时不写入该字段 */
+    grace?: AgentTokenGraceMap;
     createdAt: string;
     updatedAt: string;
 }
@@ -147,6 +177,8 @@ export interface AgentApiSettingsView {
     restBase: string | null;
     controlToken: string;
     adminToken: string;
+    /** 当前处于宽限期的旧令牌状态（不含旧令牌）；无宽限期时为空数组 */
+    tokenGrace: AgentTokenGraceStatus[];
     /** 审计日志文件路径（<userData>/agent-audit.jsonl） */
     auditFile: string;
     error?: string;

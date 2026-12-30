@@ -114,6 +114,8 @@ function runStep(label, command, args, options = {}) {
 
     runStep('test-renderer-playback（A5/A6 渲染端命令队列/取消/电台中止/wait_for_change 集成测试）',
         nodeExe, [path.join(__dirname, 'test-renderer-playback.cjs')]);
+    runStep('test-client-config（E1 DSH YAML / MCP JSON 配置片段 + 实际端口）',
+        nodeExe, [path.join(__dirname, 'test-client-config.cjs')]);
 
     runStep('test-library（AgentLibraryService 隔离 fixture + 10k 基准）',
         nodeExe, [path.join(__dirname, 'test-library.cjs')]);

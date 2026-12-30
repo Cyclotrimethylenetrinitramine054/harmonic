@@ -50,6 +50,14 @@ interface ElectronAppAPI {
 /** 内置 Agent / MCP 令牌权限级别（与主进程 agent/contracts.ts 的 AgentTokenScope 对齐） */
 type AgentTokenScope = 'control' | 'admin';
 
+/** 令牌轮换宽限状态（与主进程 agent/contracts.ts 的 AgentTokenGraceStatus 对齐；不含旧令牌） */
+interface AgentTokenGraceStatus {
+    scope: AgentTokenScope;
+    rotatedAt: string;
+    expiresAt: string;
+    remainingSeconds: number;
+}
+
 /** 内置 Agent / MCP 接口设置视图（与主进程 agent/contracts.ts 的 AgentApiSettingsView 对齐） */
 interface AgentApiSettingsView {
     enabled: boolean;
@@ -60,6 +68,8 @@ interface AgentApiSettingsView {
     restBase: string | null;
     controlToken: string;
     adminToken: string;
+    /** 当前处于宽限期的旧令牌状态（不含旧令牌）；无宽限期时为空数组 */
+    tokenGrace?: AgentTokenGraceStatus[];
     /** 审计日志文件路径（<userData>/agent-audit.jsonl） */
     auditFile: string;
     error?: string;
@@ -257,7 +267,7 @@ interface ElectronAPI {
     agentApi: {
         getSettings: () => Promise<AgentApiSettingsView>;
         updateSettings: (patch: { enabled?: boolean; port?: number }) => Promise<AgentApiSettingsView>;
-        rotateToken: (scope: AgentTokenScope) => Promise<AgentApiSettingsView>;
+        rotateToken: (scope: AgentTokenScope, graceSeconds?: number) => Promise<AgentApiSettingsView>;
         getAudit: (limit?: number) => Promise<AgentAuditEntry[]>;
     };
 

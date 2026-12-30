@@ -256,6 +256,10 @@ class Settings extends Component {
         this.agentApiCopyMcpBtn = this.element.querySelector('#agent-api-copy-mcp');
         this.agentApiCopyRestBtn = this.element.querySelector('#agent-api-copy-rest');
         this.agentApiCopyConfigBtn = this.element.querySelector('#agent-api-copy-config');
+        this.agentApiCopyDshBtn = this.element.querySelector('#agent-api-copy-dsh');
+        this.agentApiCopyDshAdminBtn = this.element.querySelector('#agent-api-copy-dsh-admin');
+        this.agentApiRotateGraceSelect = this.element.querySelector('#agent-api-rotate-grace');
+        this.agentApiGraceStatus = this.element.querySelector('#agent-api-grace-status');
         this.agentApiAuditRefreshBtn = this.element.querySelector('#agent-api-audit-refresh');
         this.agentApiAuditList = this.element.querySelector('#agent-api-audit-list');
         this.agentApiAuditPath = this.element.querySelector('#agent-api-audit-path');
@@ -1162,6 +1166,10 @@ class Settings extends Component {
             copyMcpButton: this.agentApiCopyMcpBtn,
             copyRestButton: this.agentApiCopyRestBtn,
             copyConfigButton: this.agentApiCopyConfigBtn,
+            copyDshButton: this.agentApiCopyDshBtn,
+            copyDshAdminButton: this.agentApiCopyDshAdminBtn,
+            rotateGraceSelect: this.agentApiRotateGraceSelect,
+            graceStatus: this.agentApiGraceStatus,
             auditRefreshButton: this.agentApiAuditRefreshBtn,
             auditList: this.agentApiAuditList,
             auditPath: this.agentApiAuditPath

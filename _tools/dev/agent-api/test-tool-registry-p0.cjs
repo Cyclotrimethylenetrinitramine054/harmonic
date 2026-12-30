@@ -567,7 +567,32 @@ function bearer(token, port = 39821) {
         const onDisk = JSON.parse(fs.readFileSync(store.filePath, 'utf8'));
         eq(onDisk.version, 2, 'persisted version 2');
         eq(onDisk.tokens, rotA.tokens, 'persisted rotated tokens');
+        eq(rotA.grace, undefined, 'default rotate has no grace record');
         eq(fs.readdirSync(dir).filter(name => name.endsWith('.tmp')), [], 'no leftover tmp files');
+
+        // 轮换宽限（D3）：默认 0 即时失效；graceSeconds 保留旧令牌记录，v2 可选字段
+        const graceDir = freshDir('settings-grace');
+        const graceNow = Date.parse('2026-12-30T12:00:00.000Z');
+        const graceStore = new AgentSettingsStore(graceDir, {now: () => new Date(graceNow)});
+        const g0 = graceStore.load();
+        const g1 = graceStore.rotateToken('admin', {graceSeconds: 90});
+        eq(g1.tokens.admin !== g0.tokens.admin, true, 'grace rotate changes admin');
+        eq(g1.grace.admin.token, g0.tokens.admin, 'grace keeps old admin token');
+        eq(g1.grace.admin.rotatedAt, '2026-12-30T12:00:00.000Z', 'grace rotatedAt');
+        eq(g1.grace.admin.expiresAt, '2026-12-30T12:01:30.000Z', 'grace expiresAt');
+        eq(g1.grace.control, undefined, 'other scope has no grace');
+        eq(JSON.parse(fs.readFileSync(graceStore.filePath, 'utf8')).grace.admin.token, g0.tokens.admin, 'grace persisted in config');
+        const g2 = graceStore.rotateToken('admin');
+        eq(g2.grace, undefined, 'graceSeconds 0 clears grace');
+        for (const badGrace of [-1, 3601, 1.5, '60']) {
+            let badThrew = false;
+            try {
+                graceStore.rotateToken('admin', {graceSeconds: badGrace});
+            } catch (e) {
+                badThrew = e instanceof RangeError || e instanceof TypeError;
+            }
+            ok(badThrew, `invalid graceSeconds ${String(badGrace)} rejected`);
+        }
 
         // v1 migration
         const v1dir = freshDir('settings-v1');
@@ -657,6 +682,34 @@ function bearer(token, port = 39821) {
         eq(rotAuth.verify(fakeReq(bearer(ADMIN, PORT)), PORT).status, 401, 'setTokens old admin 401');
         eq(rotAuth.verify(fakeReq(bearer(newControl, PORT)), PORT).scope, 'control', 'setTokens new control scope');
         eq(rotAuth.verify(fakeReq(bearer(newAdmin, PORT)), PORT).scope, 'admin', 'setTokens new admin scope');
+
+        // 轮换宽限（D3）：旧令牌在宽限期内按原 scope 认证并带 grace 信息；到期 401；setTokens 默认清空
+        let graceNowMs = Date.parse('2026-12-30T12:00:00.000Z');
+        const oldControl = 'o'.repeat(43);
+        const oldAdmin = 'p'.repeat(43);
+        const graceAuth = new AgentAuth({control: newControl, admin: newAdmin}, {
+            grace: {
+                control: {token: oldControl, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'},
+                admin: {token: oldAdmin, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'}
+            },
+            now: () => new Date(graceNowMs)
+        });
+        const graceControl = graceAuth.verify(fakeReq(bearer(oldControl, PORT)), PORT);
+        eq(graceControl.ok, true, 'grace old control ok');
+        eq(graceControl.scope, 'control', 'grace old control scope');
+        eq(graceControl.grace.remainingSeconds, 300, 'grace remaining 300s');
+        eq(graceControl.grace.expiresAt, '2026-12-30T12:05:00.000Z', 'grace expiresAt');
+        eq(graceAuth.verify(fakeReq(bearer(oldAdmin, PORT)), PORT).scope, 'admin', 'grace old admin scope');
+        eq(graceAuth.verify(fakeReq(bearer(newControl, PORT)), PORT).grace, undefined, 'current token has no grace marker');
+        graceNowMs = Date.parse('2026-12-30T12:05:00.000Z');
+        eq(graceAuth.verify(fakeReq(bearer(oldControl, PORT)), PORT).status, 401, 'grace expired 401');
+        eq(graceAuth.verify(fakeReq(bearer(oldAdmin, PORT)), PORT).status, 401, 'grace expired admin 401');
+        graceAuth.setTokens({control: newControl, admin: newAdmin}, {
+            admin: {token: oldAdmin, rotatedAt: '2026-12-30T12:05:00.000Z', expiresAt: '2026-12-30T12:06:00.000Z'}
+        });
+        eq(graceAuth.verify(fakeReq(bearer(oldAdmin, PORT)), PORT).grace.remainingSeconds, 60, 'setTokens grace applied');
+        graceAuth.setTokens({control: newControl, admin: newAdmin});
+        eq(graceAuth.verify(fakeReq(bearer(oldAdmin, PORT)), PORT).status, 401, 'setTokens without grace clears grace');
 
         // legacy setToken keeps single-token mode
         const legacyAuth = new AgentAuth({control: CONTROL, admin: ADMIN});
