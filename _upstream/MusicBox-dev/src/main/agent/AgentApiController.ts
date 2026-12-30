@@ -18,6 +18,7 @@ import {AgentBridge} from './AgentBridge';
 import {AgentDiscovery} from './AgentDiscovery';
 import {AgentJobService} from './AgentJobService';
 import {AgentLibraryService} from './AgentLibraryService';
+import {normalizeTrackAssets} from './libraryTrackAssets';
 import {AGENT_API_DEFAULT_PORT, AgentSettingsStore} from './AgentSettingsStore';
 import {ToolError, ToolRegistry, type ToolCallBeforeInfo} from './ToolRegistry';
 import {isContentId, normalizeContentId} from '../services/library/contentId';
@@ -68,6 +69,8 @@ const WAIT_FOR_CHANGE_DEFAULT_TIMEOUT_MS = 10000;
 const WAIT_FOR_CHANGE_MAX_TIMEOUT_MS = 25000;
 /** 等待类桥请求的额外超时余量：确保主进程比渲染端晚超时，能收到结构化结果/错误 */
 const WAIT_BRIDGE_TIMEOUT_MARGIN_MS = 5000;
+/** library_get_track 的封面/歌词查找在渲染端可能触发网络源，给比默认 15s 更宽的等待上限 */
+const TRACK_ASSETS_TIMEOUT_MS = 20000;
 
 export interface AgentApiControllerOptions {
     userDataDir: string;
@@ -332,6 +335,10 @@ export class AgentApiController extends BaseController {
         this.registry.register('playback_get_operation', (args) => this.callBridge('playback.getOperation', {operationId: args.operationId}));
         this.registry.register('playback_cancel_pending', () => this.callBridge('playback.cancelPending', {}));
         this.registry.register('playback_wait_for_change', (args) => this.toolWaitForChange(args));
+        this.registry.register('library_get_favorites', (args) => this.toolGetFavorites(args));
+        this.registry.register('library_get_recent', (args) => this.toolGetRecent(args));
+        this.registry.register('library_set_favorite', (args) => this.toolSetFavorite(args));
+        this.registry.register('library_get_track', (args) => this.toolGetTrack(args));
     }
 
     /**
@@ -462,6 +469,72 @@ export class AgentApiController extends BaseController {
             {sinceRevision, timeoutMs},
             {timeoutMs: timeoutMs + WAIT_BRIDGE_TIMEOUT_MARGIN_MS}
         );
+    }
+
+    // ── B1：收藏 / 最近播放（数据源在渲染端 localStorage，经桥读写）───────
+
+    private async toolGetFavorites(args: Record<string, unknown>): Promise<unknown> {
+        const raw = await this.callBridge('library.getFavorites', {});
+        const paths = Array.isArray(raw)
+            ? raw
+            : (isRecord(raw) && Array.isArray(raw.paths) ? raw.paths : null);
+        if (!paths) {
+            throw new ToolError('INTERNAL', '渲染端返回的收藏列表格式无效');
+        }
+        return this.libraryService.getFavorites(args, paths);
+    }
+
+    private async toolGetRecent(args: Record<string, unknown>): Promise<unknown> {
+        const raw = await this.callBridge('library.getRecent', {});
+        const items = Array.isArray(raw)
+            ? raw
+            : (isRecord(raw) && Array.isArray(raw.items) ? raw.items : null);
+        if (!items) {
+            throw new ToolError('INTERNAL', '渲染端返回的播放历史格式无效');
+        }
+        return this.libraryService.getRecent(args, items);
+    }
+
+    private async toolSetFavorite(args: Record<string, unknown>): Promise<unknown> {
+        const trackRef = args.track;
+        if (typeof trackRef !== 'string' || trackRef.trim().length === 0) {
+            throw new ToolError('INVALID_ARGUMENT', 'track 必须是非空曲目引用');
+        }
+        if (typeof args.favorite !== 'boolean') {
+            throw new ToolError('INVALID_ARGUMENT', 'favorite 必须是布尔值');
+        }
+        const track = await this.libraryService.resolveTrackSummary(trackRef);
+        const raw = await this.callBridge('library.setFavorite', {
+            filePath: track.filePath,
+            favorite: args.favorite
+        });
+        if (!isRecord(raw) || typeof raw.favorite !== 'boolean' || typeof raw.count !== 'number' || !Number.isFinite(raw.count)) {
+            throw new ToolError('INTERNAL', '渲染端返回的收藏状态格式无效');
+        }
+        return {favorite: raw.favorite, count: raw.count, track};
+    }
+
+    // ── B2：单曲详情（主进程元数据/标签 + 渲染端封面/歌词）───────────────
+
+    private async toolGetTrack(args: Record<string, unknown>): Promise<unknown> {
+        const base = await this.libraryService.getTrackBase(args);
+        const track = base.track;
+        const rawAssets = await this.callBridge(
+            'library.getTrackAssets',
+            {
+                track: {
+                    fileId: track.fileId,
+                    filePath: track.filePath,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: track.duration
+                }
+            },
+            {timeoutMs: TRACK_ASSETS_TIMEOUT_MS}
+        );
+        const {cover, lyrics} = normalizeTrackAssets(rawAssets);
+        return {...base, cover, lyrics};
     }
 
     private async toolPlaylistPlay(args: Record<string, unknown>): Promise<unknown> {

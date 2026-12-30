@@ -2,8 +2,8 @@
 
 /**
  * Agent API 协议层测试（P0 + P1）：AgentApiServer / AgentAuth / McpHandler / RestRouter（假 executor，纯 Node，无 Electron）。
- * 覆盖：29 工具、control(26)/admin(29) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
- * MCP 会话不绑定 scope、REST 29 条路由（含 5 条 P0 + 2 条 job + 2 条 wait/cancel-pending + 1 条 library/similar）、幂等 clientRequestId、鉴权/边界。
+ * 覆盖：37 工具、control(34)/admin(37) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
+ * MCP 会话不绑定 scope、REST 37 条路由（含 5 条 P0 + 2 条 job + 2 条 wait/cancel-pending + 1 条 library/similar + 8 条 B1/B2）、幂等 clientRequestId、鉴权/边界。
  * 依赖：先由 run-tests.cjs 把主进程编译到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-protocol.cjs
  */
@@ -40,7 +40,15 @@ const NEW_ROUTE_KEYS = [
     'GET /api/v1/jobs/status',
     'POST /api/v1/jobs/cancel',
     'POST /api/v1/player/cancel-pending',
-    'GET /api/v1/player/wait'
+    'GET /api/v1/player/wait',
+    'GET /api/v1/library/tracks/detail',
+    'POST /api/v1/library/playlists/create',
+    'POST /api/v1/library/playlists/add-tracks',
+    'POST /api/v1/library/playlists/remove-tracks',
+    'POST /api/v1/library/playlists/rename',
+    'GET /api/v1/library/favorites',
+    'POST /api/v1/library/favorites/set',
+    'GET /api/v1/library/recent'
 ];
 
 let passed = 0;
@@ -301,7 +309,7 @@ function assertToolsShape(tools) {
                 token: LEGACY_TOKEN, sessionId
             });
             assert.strictEqual(list.status, 200);
-            assert.strictEqual(list.json.result.tools.length, 29);
+            assert.strictEqual(list.json.result.tools.length, 37);
         } finally {
             legacy.server.close();
         }
@@ -334,7 +342,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp: session enforcement, notification 202, ping, tools/list (29) without requiredScope and protocol header', async () => {
+    await test('mcp: session enforcement, notification 202, ping, tools/list (37) without requiredScope and protocol header', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -357,12 +365,12 @@ function assertToolsShape(tools) {
             const list = await mcp(port, {jsonrpc: '2.0', id: 8, method: 'tools/list'}, {sessionId});
             assert.strictEqual(list.status, 200);
             const tools = list.json.result.tools;
-            assert.strictEqual(TOOL_DEFINITIONS.length, 29);
-            assert.strictEqual(tools.length, 29);
+            assert.strictEqual(TOOL_DEFINITIONS.length, 37);
+            assert.strictEqual(tools.length, 37);
             assert.deepStrictEqual(tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             // registry.list() 内部带 requiredScope；对外 MCP 响应只含 4 个标准字段
             const internal = started.registry.list();
-            assert.strictEqual(internal.length, 29);
+            assert.strictEqual(internal.length, 37);
             assert.ok(internal.every(tool => tool.requiredScope === 'control' || tool.requiredScope === 'admin'));
             assertToolsShape(tools);
 
@@ -390,7 +398,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp scope: control sees 26, admin 29, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
+    await test('mcp scope: control sees 34, admin 37, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -400,7 +408,7 @@ function assertToolsShape(tools) {
                 sessionId: adminSession, token: TOKENS.admin
             });
             assert.strictEqual(adminList.status, 200);
-            assert.strictEqual(adminList.json.result.tools.length, 29);
+            assert.strictEqual(adminList.json.result.tools.length, 37);
             assert.deepStrictEqual(adminList.json.result.tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             assertToolsShape(adminList.json.result.tools);
 
@@ -409,7 +417,7 @@ function assertToolsShape(tools) {
                 sessionId: controlSession, token: TOKENS.control
             });
             assert.strictEqual(controlList.status, 200);
-            assert.strictEqual(controlList.json.result.tools.length, 26);
+            assert.strictEqual(controlList.json.result.tools.length, 34);
             const controlNames = controlList.json.result.tools.map(tool => tool.name);
             assert.deepStrictEqual(controlNames, CONTROL_TOOL_NAMES);
             for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
@@ -417,21 +425,21 @@ function assertToolsShape(tools) {
             }
             assertToolsShape(controlList.json.result.tools);
 
-            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（26）
+            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（34）
             const mixedList = await mcp(port, {jsonrpc: '2.0', id: 4, method: 'tools/list'}, {
                 sessionId: adminSession, token: TOKENS.control
             });
             assert.strictEqual(mixedList.status, 200);
-            assert.strictEqual(mixedList.json.result.tools.length, 26);
+            assert.strictEqual(mixedList.json.result.tools.length, 34);
             const mixedAdminList = await mcp(port, {jsonrpc: '2.0', id: 5, method: 'tools/list'}, {
                 sessionId: controlSession, token: TOKENS.admin
             });
             assert.strictEqual(mixedAdminList.status, 200);
-            assert.strictEqual(mixedAdminList.json.result.tools.length, 29);
+            assert.strictEqual(mixedAdminList.json.result.tools.length, 37);
 
             // registry.list(scope)
-            assert.strictEqual(started.registry.list('control').length, 26);
-            assert.strictEqual(started.registry.list('admin').length, 29);
+            assert.strictEqual(started.registry.list('control').length, 34);
+            assert.strictEqual(started.registry.list('admin').length, 37);
             assert.ok(started.registry.list('control').every(tool => tool.requiredScope === 'control'));
             assert.deepStrictEqual(started.registry.list('control').map(tool => tool.name), CONTROL_TOOL_NAMES);
 
@@ -734,11 +742,11 @@ function assertToolsShape(tools) {
     });
 
     // ---------------------------------------------------------------- REST
-    await test('rest: all 29 routes cover 29 tools, with query coercion, body passthrough and 10 new routes', async () => {
-        assert.strictEqual(TOOL_DEFINITIONS.length, 29);
-        assert.strictEqual(AGENT_REST_ROUTES.length, 29);
+    await test('rest: all 37 routes cover 37 tools, with query coercion, body passthrough and 18 new routes', async () => {
+        assert.strictEqual(TOOL_DEFINITIONS.length, 37);
+        assert.strictEqual(AGENT_REST_ROUTES.length, 37);
         const routeKeys = AGENT_REST_ROUTES.map(route => `${route.method} ${route.path}`);
-        assert.strictEqual(new Set(routeKeys).size, 29);
+        assert.strictEqual(new Set(routeKeys).size, 37);
         assert.deepStrictEqual(
             AGENT_REST_ROUTES.map(route => route.tool).sort(),
             TOOL_DEFINITIONS.map(tool => tool.name).sort()
@@ -904,6 +912,60 @@ function assertToolsShape(tools) {
             assert.strictEqual(waitBadTimeout.status, 400);
             assert.strictEqual(waitBadTimeout.json.error.code, 'INVALID_ARGUMENT');
 
+            // P1 B1/B2 新增 8 条路由
+            const detailById = await api(port, 'GET', '/api/v1/library/tracks/detail?fileId=id-a');
+            assert.strictEqual(detailById.status, 200, detailById.text);
+            assert.deepStrictEqual(detailById.json.data.echo, {fileId: 'id-a'});
+            const detailByPath = await api(port, 'GET', '/api/v1/library/tracks/detail?filePath=C%3A%5CMusic%5Ca.mp3');
+            assert.strictEqual(detailByPath.status, 200, detailByPath.text);
+            assert.deepStrictEqual(detailByPath.json.data.echo, {filePath: 'C:\\Music\\a.mp3'});
+            const detailMissing = await api(port, 'GET', '/api/v1/library/tracks/detail?fileId=missing');
+            assert.strictEqual(detailMissing.status, 404, detailMissing.text);
+            assert.strictEqual(detailMissing.json.error.code, 'TRACK_NOT_FOUND');
+            const detailEmpty = await api(port, 'GET', '/api/v1/library/tracks/detail');
+            assert.strictEqual(detailEmpty.status, 400, detailEmpty.text);
+            assert.strictEqual(detailEmpty.json.error.code, 'INVALID_ARGUMENT');
+
+            const createPlaylist = await api(port, 'POST', '/api/v1/library/playlists/create', {
+                body: {name: 'New List', description: 'desc'}
+            });
+            assert.strictEqual(createPlaylist.status, 200, createPlaylist.text);
+            assert.deepStrictEqual(createPlaylist.json.data.echo, {name: 'New List', description: 'desc'});
+            assert.strictEqual(createPlaylist.json.data.playlist.name, 'New List');
+            const createConflict = await api(port, 'POST', '/api/v1/library/playlists/create', {
+                body: {name: 'Existing'}
+            });
+            assert.strictEqual(createConflict.status, 409, createConflict.text);
+            assert.strictEqual(createConflict.json.error.code, 'PLAYLIST_NAME_CONFLICT');
+
+            const addToPlaylist = await api(port, 'POST', '/api/v1/library/playlists/add-tracks', {
+                body: {playlist: 'List', tracks: ['id-a', 'C:\\Music\\b.mp3']}
+            });
+            assert.strictEqual(addToPlaylist.status, 200, addToPlaylist.text);
+            assert.deepStrictEqual(addToPlaylist.json.data.echo, {playlist: 'List', tracks: ['id-a', 'C:\\Music\\b.mp3']});
+            const removeFromPlaylist = await api(port, 'POST', '/api/v1/library/playlists/remove-tracks', {
+                body: {playlist: {id: 'pl-1'}, track: 'id-a'}
+            });
+            assert.strictEqual(removeFromPlaylist.status, 200, removeFromPlaylist.text);
+            assert.deepStrictEqual(removeFromPlaylist.json.data.echo, {playlist: {id: 'pl-1'}, track: 'id-a'});
+            const renamePlaylist = await api(port, 'POST', '/api/v1/library/playlists/rename', {
+                body: {playlist: 'List', newName: 'Renamed'}
+            });
+            assert.strictEqual(renamePlaylist.status, 200, renamePlaylist.text);
+            assert.deepStrictEqual(renamePlaylist.json.data.echo, {playlist: 'List', newName: 'Renamed'});
+
+            const favorites = await api(port, 'GET', '/api/v1/library/favorites?limit=5');
+            assert.strictEqual(favorites.status, 200, favorites.text);
+            assert.deepStrictEqual(favorites.json.data.echo, {limit: 5});
+            const setFavorite = await api(port, 'POST', '/api/v1/library/favorites/set', {
+                body: {track: 'id-a', favorite: true}
+            });
+            assert.strictEqual(setFavorite.status, 200, setFavorite.text);
+            assert.deepStrictEqual(setFavorite.json.data.echo, {track: 'id-a', favorite: true});
+            const recent = await api(port, 'GET', '/api/v1/library/recent?limit=10');
+            assert.strictEqual(recent.status, 200, recent.text);
+            assert.deepStrictEqual(recent.json.data.echo, {limit: 10});
+
             const missingTarget = await api(port, 'POST', '/api/v1/player/queue/jump', {body: {}});
             assert.strictEqual(missingTarget.status, 400);
             assert.strictEqual(missingTarget.json.error.code, 'INVALID_ARGUMENT');
@@ -929,6 +991,16 @@ function assertToolsShape(tools) {
             const wrongMethodWait = await api(port, 'POST', '/api/v1/player/wait', {body: {sinceRevision: 0}});
             assert.strictEqual(wrongMethodWait.status, 405);
             assert.strictEqual(wrongMethodWait.headers.get('allow'), 'GET');
+
+            const wrongMethodCreate = await api(port, 'GET', '/api/v1/library/playlists/create');
+            assert.strictEqual(wrongMethodCreate.status, 405);
+            assert.strictEqual(wrongMethodCreate.headers.get('allow'), 'POST');
+            const wrongMethodDetail = await api(port, 'POST', '/api/v1/library/tracks/detail', {body: {fileId: 'id-a'}});
+            assert.strictEqual(wrongMethodDetail.status, 405);
+            assert.strictEqual(wrongMethodDetail.headers.get('allow'), 'GET');
+            const wrongMethodFavSet = await api(port, 'GET', '/api/v1/library/favorites/set');
+            assert.strictEqual(wrongMethodFavSet.status, 405);
+            assert.strictEqual(wrongMethodFavSet.headers.get('allow'), 'POST');
             const unknownQueue = await api(port, 'GET', '/api/v1/player/queue');
             assert.strictEqual(unknownQueue.status, 404);
             assert.strictEqual(unknownQueue.json.error.code, 'NOT_FOUND');

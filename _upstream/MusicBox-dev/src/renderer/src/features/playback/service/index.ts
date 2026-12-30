@@ -1,4 +1,5 @@
 export {AudioEngineAdapter} from './AudioEngineAdapter';
+export {FavoriteTracksStore, favoriteTracksStore} from './FavoriteTracksStore';
 export {AudioEngineManager} from './audioEngine';
 export {PlaybackApiAdapter, playbackApiAdapter} from './PlaybackApiAdapter';
 export {PlaybackPersistence} from './PlaybackPersistence';

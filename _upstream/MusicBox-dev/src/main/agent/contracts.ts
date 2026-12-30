@@ -1,5 +1,5 @@
 /**
- * Agent API 跨模块契约（P0 扩展版，2026-12-30）。
+ * Agent API 跨模块契约（P0 扩展版，2026-12-30；P1 曲库写与记忆扩展 2026-12-30）。
  *
  * 该文件只有类型声明，不引入 Electron 运行时依赖，渲染端/纯 Node 测试都只按这里约定对接。
  */
@@ -182,3 +182,205 @@ export interface AgentBridgeRequestOptions {
 export type AgentBridgeResponse =
     | {id: string; ok: true; result: unknown}
     | {id: string; ok: false; error: {code: string; message: string; details?: unknown}};
+
+// ── P1 曲库写与记忆（B1/B2）─────────────────────────────────────────────
+
+/** 7 字段曲目摘要（与 library_get_playlist.tracks / library_search_tracks 既有口径一致） */
+export interface TrackSummary {
+    fileId: string;
+    /** 稳定内容 ID（sha256:<64 hex>）；尚未计算时为 null */
+    contentId: string | null;
+    filePath: string;
+    fileName: string;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number;
+}
+
+/** 歌单引用：字符串（id / 精确名称 / 唯一大小写不敏感名称）或对象（id/name 恰好一个） */
+export type PlaylistReference = string | {id?: string; name?: string};
+
+/** 写操作返回的歌单摘要 */
+export interface PlaylistWriteSummary {
+    id: string;
+    name: string;
+    description: string;
+    trackCount: number;
+    createdAt: number;
+    updatedAt: number;
+}
+
+export interface LibraryCreatePlaylistResult {
+    playlist: PlaylistWriteSummary;
+}
+
+export interface PlaylistTrackSkip {
+    fileId: string;
+    filePath: string;
+    title: string;
+    reason: 'already_in_playlist' | 'not_in_playlist';
+}
+
+export interface LibraryAddToPlaylistResult {
+    playlist: PlaylistWriteSummary;
+    added: TrackSummary[];
+    skipped: PlaylistTrackSkip[];
+    changed: boolean;
+}
+
+export interface LibraryRemoveFromPlaylistResult {
+    playlist: PlaylistWriteSummary;
+    removed: TrackSummary[];
+    skipped: PlaylistTrackSkip[];
+    changed: boolean;
+}
+
+export interface LibraryRenamePlaylistResult {
+    playlist: PlaylistWriteSummary;
+    changed: boolean;
+}
+
+/** 标签值来源：manual = LabelOverrideService 手动覆盖；analyzed = 分析快照；none = 无 */
+export type TrackTagSource = 'manual' | 'analyzed' | 'none';
+
+/** 单曲标签的 8 个字段（与 library_search_tracks 的 tags 口径一致） */
+export interface TrackTagValues {
+    style: string | null;
+    mood: string | null;
+    tempo: number | null;
+    keyIndex: number | null;
+    keyName: string | null;
+    keyMode: string | null;
+    valence: number | null;
+    arousal: number | null;
+}
+
+export interface TrackTagSources {
+    style: TrackTagSource;
+    mood: TrackTagSource;
+    tempo: TrackTagSource;
+    keyIndex: TrackTagSource;
+    keyName: TrackTagSource;
+    keyMode: TrackTagSource;
+    valence: TrackTagSource;
+    arousal: TrackTagSource;
+}
+
+/** 单曲完整元数据（全部来自 LibraryCacheManager 的缓存字段，缺失值以 null/空串/0 表示） */
+export interface TrackDetailMetadata {
+    fileId: string;
+    filePath: string;
+    fileName: string;
+    title: string;
+    artist: string;
+    album: string;
+    albumArtist: string;
+    genre: string;
+    year: number | string | null;
+    track: number | null;
+    disc: number | null;
+    duration: number;
+    bitrate: number | null;
+    sampleRate: number | null;
+    format: string;
+    fileSize: number;
+    lastModified: number | null;
+    addedAt: number | null;
+    hasCover: boolean;
+}
+
+/** 主进程可独立给出的单曲详情（封面/歌词需经桥由渲染端补充） */
+export interface TrackDetailBase {
+    track: TrackDetailMetadata;
+    analyzed: boolean;
+    tags: TrackTagValues | null;
+    tagSource: TrackTagSource;
+    tagSources: TrackTagSources;
+}
+
+export interface TrackCoverInfo {
+    /** manual = 手动指定；embedded = 音频内嵌；local = 本地封面缓存；network = 网络封面源 */
+    source: 'manual' | 'embedded' | 'local' | 'network';
+    /** 渲染端 CoverResult.type：embedded / local-file / blob / url（无则 null） */
+    type: string | null;
+    filePath: string | null;
+    /** 仅保留 http(s):// 或 file:// 的可服务 URL；blob:/data: 一律丢弃 */
+    url: string | null;
+    format: string | null;
+    mimeType: string | null;
+    size: number | null;
+}
+
+export type TrackLyricsFormat = 'lrc' | 'ttml' | 'plain';
+
+export interface TrackLyricsInfo {
+    /** 实际来源：embedded / local / network-ttml / network-lrc 等（来自歌词查找服务） */
+    source: string;
+    format: TrackLyricsFormat;
+    /** 截断后的歌词原文（最多 MAX_TRACK_LYRICS_CHARS 字符） */
+    content: string;
+    /** 截断前的原文总长度 */
+    totalLength: number;
+    truncated: boolean;
+}
+
+export interface TrackDetailResult extends TrackDetailBase {
+    cover: TrackCoverInfo | null;
+    lyrics: TrackLyricsInfo | null;
+}
+
+/** 收藏曲目条目：在曲库则返回完整 TrackSummary 字段，否则给基础信息并标 inLibrary:false */
+export interface FavoriteTrackItem {
+    fileId: string | null;
+    contentId: string | null;
+    filePath: string;
+    fileName: string;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number;
+    inLibrary: boolean;
+}
+
+export interface LibraryFavoritesResult {
+    total: number;
+    limit: number;
+    items: FavoriteTrackItem[];
+}
+
+/** 最近播放条目：在曲库时以曲库元数据为准，不在曲库时保留历史记录中的基础信息 */
+export interface RecentTrackItem {
+    fileId: string | null;
+    contentId: string | null;
+    filePath: string;
+    fileName: string;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number;
+    playTime: number | null;
+    inLibrary: boolean;
+}
+
+export interface LibraryRecentResult {
+    total: number;
+    limit: number;
+    items: RecentTrackItem[];
+}
+
+export interface LibrarySetFavoriteResult {
+    favorite: boolean;
+    count: number;
+    track: TrackSummary;
+}
+
+/** 渲染端 library.getTrackAssets 请求中的曲目定位信息 */
+export interface TrackAssetsRequestTrack {
+    fileId: string;
+    filePath: string;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number;
+}

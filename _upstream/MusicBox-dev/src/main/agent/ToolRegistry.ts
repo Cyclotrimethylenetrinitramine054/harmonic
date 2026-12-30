@@ -175,9 +175,26 @@ function objectSchema(
     };
 }
 
+/** 歌单引用参数：字符串（id / 精确名 / 唯一大小写不敏感名）或对象（id/name 恰好一个） */
+const PLAYLIST_REF_SCHEMA: JsonSchema = {
+    description:
+        'Existing playlist: a string (id, exact name, or unique case-insensitive name) or an object {id?|name?}.',
+    anyOf: [
+        {type: 'string', minLength: 1},
+        objectSchema({
+            id: {type: 'string', minLength: 1},
+            name: {type: 'string', minLength: 1}
+        })
+    ]
+} as JsonSchema;
+
+const PLAYLIST_TRACK_REFS_DESC =
+    'Track reference(s): each is a fileId (preferred stable id) or filePath (exact or normalized: backslashes + case-insensitive).';
+
 /**
- * 全部对外工具定义（29 个；19 个基线 + 5 个 P0 播放/操作工具 + 2 个 P1 长任务工具 job_status/job_cancel
- * + 2 个 P1 播放可靠性工具 playback_cancel_pending / playback_wait_for_change + 1 个 P1 相似推荐工具 library_similar_tracks）。
+ * 全部对外工具定义（37 个；19 个基线 + 5 个 P0 播放/操作工具 + 2 个 P1 长任务工具 job_status/job_cancel
+ * + 2 个 P1 播放可靠性工具 playback_cancel_pending / playback_wait_for_change + 1 个 P1 相似推荐工具 library_similar_tracks
+ * + 8 个 P1 曲库写与详情工具；control 34 / admin 37）。
  * 修改名称/参数 schema 必须同步：
  * - RestRouter 的路由映射（若路由依赖参数名）
  * - docs/34-Agent接口使用说明.md
@@ -291,6 +308,131 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             name: {type: 'string', minLength: 1}
         }),
         annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_get_track',
+        description:
+            'Get full details for one library track: metadata (title/artist/album/albumArtist/genre/year/track/disc/' +
+            'duration/bitrate/sampleRate/format/filePath/fileId/fileSize etc.), effective tags with their sources ' +
+            '(manual label overrides take priority over analyzed tags; per-field and overall source are manual|analyzed|none), ' +
+            'cover info (manual/embedded/local/network; no binary data) and lyrics info (source, format lrc|ttml|plain, ' +
+            'content truncated to 4000 chars with truncated flag). Cover/lyrics come from the renderer lookup services ' +
+            'used by the player. Provide at least one of fileId / contentId / filePath (lookup order: fileId, ' +
+            'contentId, filePath). Read-only.',
+        inputSchema: objectSchema({
+            fileId: {type: 'string', minLength: 1, description: 'Library fileId (md5 of path + size + mtime).'},
+            contentId: {type: 'string', minLength: 1, description: 'Stable content id (sha256:<64 hex>).'},
+            filePath: {type: 'string', minLength: 1, description: 'Track file path (exact or normalized: backslashes + case-insensitive).'}
+        }),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_get_favorites',
+        description:
+            'List favorite tracks (the heart/favorite list stored in the app renderer as favoriteTrackPaths by filePath). ' +
+            'Each item is matched to the library by filePath: in-library items carry library metadata (inLibrary:true); ' +
+            'paths not in the library are still returned with basic info and inLibrary:false. Newest order as stored; ' +
+            'limit defaults to 20 and max 100. Read-only.',
+        inputSchema: objectSchema({
+            limit: {type: 'integer', minimum: 1, maximum: 100, description: 'Max items (default 20, max 100).'}
+        }),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_get_recent',
+        description:
+            'List recently played tracks (the renderer play history, newest first, each with playTime epoch ms). ' +
+            'Entries are enriched from the library by filePath when available (inLibrary:true). ' +
+            'limit defaults to 20 and max 100. Read-only.',
+        inputSchema: objectSchema({
+            limit: {type: 'integer', minimum: 1, maximum: 100, description: 'Max items (default 20, max 100).'}
+        }),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_set_favorite',
+        description:
+            'Set or clear the favorite (heart) flag for a library track. The favorite list stays in the renderer ' +
+            'localStorage (favoriteTrackPaths by filePath); the currently playing track heart button refreshes immediately. ' +
+            'Idempotent: setting the same value again keeps the state and count unchanged. Returns {favorite, count, track}.',
+        inputSchema: objectSchema({
+            track: {type: 'string', minLength: 1, description: 'Track reference: fileId or filePath.'},
+            favorite: {type: 'boolean', description: 'true = add to favorites, false = remove from favorites.'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['track', 'favorite']),
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
+    },
+    {
+        name: 'library_create_playlist',
+        description:
+            'Create an empty playlist. The name is trimmed; duplicate names (same trimmed name, case-sensitive) ' +
+            'return PLAYLIST_NAME_CONFLICT. Saves the library cache and broadcasts library:updated. Returns {playlist} ' +
+            'with {id, name, description, trackCount, createdAt, updatedAt}.',
+        inputSchema: objectSchema({
+            name: {type: 'string', minLength: 1, maxLength: 200, description: 'Playlist name (trimmed, 1-200 chars).'},
+            description: {type: 'string', maxLength: 1000, description: 'Optional description (max 1000 chars).'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['name']),
+        annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'library_add_to_playlist',
+        description:
+            'Add one or more library tracks to a playlist by track reference (fileId or filePath). Provide the playlist ' +
+            '(id or name) and exactly one of track (single reference) or tracks (1-200 references). All references are ' +
+            'resolved first: any unknown reference fails the whole call with TRACK_NOT_FOUND and nothing is changed. ' +
+            'Tracks already in the playlist (or repeated in the request) are skipped and reported in skipped. ' +
+            'Saves the library cache and broadcasts library:updated when at least one track is added. ' +
+            'Returns {playlist, added, skipped, changed}.',
+        inputSchema: objectSchema({
+            playlist: PLAYLIST_REF_SCHEMA,
+            track: {type: 'string', minLength: 1, description: `A single track reference. ${PLAYLIST_TRACK_REFS_DESC}`},
+            tracks: {
+                type: 'array',
+                items: {type: 'string', minLength: 1},
+                minItems: 1,
+                maxItems: 200,
+                description: `Multiple track references, in order. ${PLAYLIST_TRACK_REFS_DESC}`
+            },
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['playlist']),
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
+    },
+    {
+        name: 'library_remove_from_playlist',
+        description:
+            'Remove one or more library tracks from a playlist by track reference (fileId or filePath). Provide the ' +
+            'playlist (id or name) and exactly one of track (single reference) or tracks (1-200 references). All ' +
+            'references are resolved first: any unknown reference fails the whole call with TRACK_NOT_FOUND and nothing ' +
+            'is changed. Tracks not currently in the playlist are skipped and reported in skipped. ' +
+            'Saves the library cache and broadcasts library:updated when at least one track is removed. ' +
+            'Returns {playlist, removed, skipped, changed}.',
+        inputSchema: objectSchema({
+            playlist: PLAYLIST_REF_SCHEMA,
+            track: {type: 'string', minLength: 1, description: `A single track reference. ${PLAYLIST_TRACK_REFS_DESC}`},
+            tracks: {
+                type: 'array',
+                items: {type: 'string', minLength: 1},
+                minItems: 1,
+                maxItems: 200,
+                description: `Multiple track references, in order. ${PLAYLIST_TRACK_REFS_DESC}`
+            },
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['playlist']),
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
+    },
+    {
+        name: 'library_rename_playlist',
+        description:
+            'Rename a playlist (id or name) to newName (trimmed, 1-200 chars). Renaming to the same trimmed name is a ' +
+            'no-op with changed:false. A name already used by another playlist returns PLAYLIST_NAME_CONFLICT. ' +
+            'Saves the library cache and broadcasts library:updated when changed. Returns {playlist, changed}.',
+        inputSchema: objectSchema({
+            playlist: PLAYLIST_REF_SCHEMA,
+            newName: {type: 'string', minLength: 1, maxLength: 200, description: 'New playlist name (trimmed, 1-200 chars).'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['playlist', 'newName']),
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
     },
     {
         name: 'library_add_tracks',

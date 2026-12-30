@@ -1,9 +1,10 @@
 'use strict';
 
 /**
- * 假工具实现（P0 + P1：29 个工具 = 原 19 + 5 个 P0 播放队列/操作查询工具 + 2 个 job_status/job_cancel
- * + 2 个播放可靠性工具 playback_cancel_pending / playback_wait_for_change + 1 个 library_similar_tracks）。
- * 给 ToolRegistry 注册全部 29 个工具的假 handler，返回固定假数据或按参数触发业务错误；
+ * 假工具实现（P0 + P1：37 个工具 = 原 19 + 5 个 P0 播放队列/操作查询工具 + 2 个 job_status/job_cancel
+ * + 2 个播放可靠性工具 playback_cancel_pending / playback_wait_for_change + 1 个 library_similar_tracks
+ * + 8 个曲库写与详情工具）。
+ * 给 ToolRegistry 注册全部 37 个工具的假 handler，返回固定假数据或按参数触发业务错误；
  * 供 test-protocol.cjs、test-mcp-client.mjs、test-dsh-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
  */
 
@@ -14,6 +15,14 @@ const EXPECTED_TOOL_NAMES = [
     'library_similar_tracks',
     'library_list_playlists',
     'library_get_playlist',
+    'library_get_track',
+    'library_get_favorites',
+    'library_get_recent',
+    'library_set_favorite',
+    'library_create_playlist',
+    'library_add_to_playlist',
+    'library_remove_from_playlist',
+    'library_rename_playlist',
     'library_add_tracks',
     'library_add_folder',
     'analysis_status',
@@ -84,6 +93,55 @@ function buildFakeHandlers(ToolError) {
             if (args.name === 'missing') throw new ToolError('PLAYLIST_NOT_FOUND', 'playlist not found');
             return {echo: args};
         },
+        library_get_track: args => {
+            if (!args.fileId && !args.filePath) {
+                throw new ToolError('INVALID_ARGUMENT', '必须提供 fileId 或 filePath 之一', {fields: ['fileId', 'filePath']});
+            }
+            if (args.fileId === 'missing' || args.filePath === 'C:\\Music\\missing.mp3') {
+                throw new ToolError('TRACK_NOT_FOUND', 'track not found', {unresolved: [args.fileId ?? args.filePath]});
+            }
+            return {
+                track: {fileId: args.fileId ?? 'id-a', filePath: args.filePath ?? 'C:\\Music\\a.mp3', title: 'A'},
+                analyzed: false,
+                tags: null,
+                tagSource: 'none',
+                tagSources: {},
+                cover: null,
+                lyrics: null,
+                echo: args
+            };
+        },
+        library_get_favorites: args => ({total: 0, limit: args.limit ?? 20, items: [], echo: args}),
+        library_get_recent: args => ({total: 0, limit: args.limit ?? 20, items: [], echo: args}),
+        library_set_favorite: args => ({
+            favorite: args.favorite,
+            count: args.favorite ? 1 : 0,
+            track: {fileId: 'id-a', filePath: 'C:\\Music\\a.mp3', fileName: 'a.mp3', title: 'A', artist: 'Artist', album: 'Album', duration: 100},
+            echo: args
+        }),
+        library_create_playlist: args => {
+            if (args.name === 'Existing') throw new ToolError('PLAYLIST_NAME_CONFLICT', 'playlist name exists', {name: args.name});
+            return {playlist: {id: 'pl-new', name: args.name, description: args.description ?? '', trackCount: 0, createdAt: 1, updatedAt: 1}, echo: args};
+        },
+        library_add_to_playlist: args => ({
+            playlist: {id: 'pl-1', name: 'List', description: '', trackCount: 1, createdAt: 1, updatedAt: 2},
+            added: [],
+            skipped: [],
+            changed: false,
+            echo: args
+        }),
+        library_remove_from_playlist: args => ({
+            playlist: {id: 'pl-1', name: 'List', description: '', trackCount: 0, createdAt: 1, updatedAt: 2},
+            removed: [],
+            skipped: [],
+            changed: false,
+            echo: args
+        }),
+        library_rename_playlist: args => ({
+            playlist: {id: 'pl-1', name: args.newName, description: '', trackCount: 0, createdAt: 1, updatedAt: 2},
+            changed: true,
+            echo: args
+        }),
         library_add_tracks: args => ({added: [], existing: [], failed: [], outsideRegisteredFolders: [], analysis: {started: false, reason: 'no_new_tracks'}, echo: args}),
         library_add_folder: args => ({folderPath: args.path, addedCount: 0, totalCountAfter: 0, registered: true, analysis: {started: false, reason: 'no_new_tracks'}, echo: args}),
         analysis_status: args => ({running: false, echo: args}),

@@ -16,13 +16,29 @@ import type {
     AgentJobProgress,
     AgentJobSnapshot,
     AgentLibraryServiceDeps,
+    FavoriteTrackItem,
+    LibraryAddToPlaylistResult,
+    LibraryCreatePlaylistResult,
+    LibraryFavoritesResult,
+    LibraryRecentResult,
+    LibraryRemoveFromPlaylistResult,
+    LibraryRenamePlaylistResult,
     LibraryStats,
     PlaybackTrack,
+    PlaylistTrackSkip,
+    PlaylistWriteSummary,
     PlaylistPlayInput,
-    PlaylistPlayResolved
+    PlaylistPlayResolved,
+    RecentTrackItem,
+    TrackDetailBase,
+    TrackDetailMetadata,
+    TrackSummary,
+    TrackTagSource,
+    TrackTagSources,
+    TrackTagValues
 } from './contracts';
 import type {DirectoryScanOptions, DirectoryScanResult} from '../controllers/LibraryController';
-import {LABEL_MOODS, LABEL_STYLES} from '../services/labels/LabelOverrideService';
+import {LABEL_MOODS, LABEL_STYLES, type LabelOverride} from '../services/labels/LabelOverrideService';
 import {readMusicFolderRoots} from '../services/analysis/MusicFolderRoots';
 import type {CachedTrack, Playlist} from '../services/library/LibraryCacheManager';
 import type {AnalysisStatus} from '../services/analysis/AnalysisRunner';
@@ -52,6 +68,17 @@ const MAX_ADD_TRACKS = 500;
 const MAX_WAIT_MS = 600_000;
 const DEFAULT_SIMILAR_K = 10;
 const MAX_SIMILAR_K = 50;
+/** 收藏/最近播放列表默认条数与上限 */
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 100;
+/** 歌单写工具限制 */
+const MAX_PLAYLIST_NAME_LENGTH = 200;
+const MAX_PLAYLIST_DESCRIPTION_LENGTH = 1000;
+const MAX_PLAYLIST_TRACK_REFS = 200;
+
+const TAG_FIELDS: ReadonlyArray<keyof TrackTagValues> = [
+    'style', 'mood', 'tempo', 'keyIndex', 'keyName', 'keyMode', 'valence', 'arousal'
+];
 
 type AnalysisReason =
     | 'disabled'
@@ -59,18 +86,6 @@ type AnalysisReason =
     | 'already_running'
     | 'environment_not_ready'
     | 'outside_registered_folders';
-
-/** 曲目摘要：原 7 字段（§3.1）+ 可选稳定内容 ID 字段（null = 尚未计算/无） */
-interface TrackSummary {
-    fileId: string;
-    contentId: string | null;
-    filePath: string;
-    fileName: string;
-    title: string;
-    artist: string;
-    album: string;
-    duration: number;
-}
 
 interface SearchTrackTags {
     style: string;
@@ -316,6 +331,57 @@ function toSearchTags(tags: RadioTrack): SearchTrackTags {
     };
 }
 
+
+function finiteNumberOrNull(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function toPlaylistWriteSummary(playlist: Playlist): PlaylistWriteSummary {
+    return {
+        id: playlist.id,
+        name: playlist.name,
+        description: playlist.description ?? '',
+        trackCount: Array.isArray(playlist.trackIds) ? playlist.trackIds.length : 0,
+        createdAt: playlist.createdAt,
+        updatedAt: playlist.updatedAt
+    };
+}
+
+/** 聚合缓存中可得的全部单曲元数据字段；缺失值按空串/0/null 输出 */
+function toTrackDetailMetadata(track: CachedTrack): TrackDetailMetadata {
+    const filePath = String(track.filePath ?? '');
+    const extFormat = path.extname(filePath).replace(/^\./, '').toLowerCase();
+    const rawFormat = typeof track.format === 'string' && track.format.trim()
+        ? track.format.trim().toLowerCase()
+        : extFormat;
+    const addedRaw = track.addedToCache ?? track.addedAt;
+    return {
+        fileId: String(track.fileId ?? ''),
+        filePath,
+        fileName: typeof track.fileName === 'string' && track.fileName ? track.fileName : path.basename(filePath),
+        title: track.title ?? '',
+        artist: track.artist ?? '',
+        album: track.album ?? '',
+        albumArtist: typeof track.albumArtist === 'string' ? track.albumArtist : '',
+        genre: genreToString(track.genre),
+        year: track.year ?? null,
+        track: finiteNumberOrNull(track.track ?? track.trackNumber),
+        disc: finiteNumberOrNull(track.disc ?? track.diskNumber),
+        duration: typeof track.duration === 'number' && Number.isFinite(track.duration) ? track.duration : 0,
+        bitrate: finiteNumberOrNull(track.bitrate),
+        sampleRate: finiteNumberOrNull(track.sampleRate),
+        format: rawFormat,
+        fileSize: typeof track.fileSize === 'number' && Number.isFinite(track.fileSize) ? track.fileSize : 0,
+        lastModified: finiteNumberOrNull(track.lastModified),
+        addedAt: finiteNumberOrNull(addedRaw),
+        hasCover: track.hasCover === true
+    };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function readOptionalString(args: Record<string, unknown>, field: string): string | undefined {
     const value = args[field];
     if (value === undefined || value === null) return undefined;
@@ -396,6 +462,8 @@ export class AgentLibraryService {
     private lastAnalysisFinishedAt: string | null = null;
     /** analysis 作业轮询 AnalysisController.status 的间隔 */
     private readonly analysisPollIntervalMs: number;
+    /** 歌单写操作 FIFO 串行链：避免并发写让 saveCache 落盘顺序与内存状态不一致 */
+    private libraryWriteChain: Promise<void> = Promise.resolve();
 
     constructor(readonly deps: AgentLibraryServiceDeps) {
         this.jobService = deps.jobService ?? new AgentJobService();
@@ -410,6 +478,10 @@ export class AgentLibraryService {
         registry.register('library_similar_tracks', (args) => this.toolSimilarTracks(args));
         registry.register('library_list_playlists', () => this.toolListPlaylists());
         registry.register('library_get_playlist', (args) => this.toolGetPlaylist(args));
+        registry.register('library_create_playlist', (args) => this.toolCreatePlaylist(args));
+        registry.register('library_add_to_playlist', (args) => this.toolAddToPlaylist(args));
+        registry.register('library_remove_from_playlist', (args) => this.toolRemoveFromPlaylist(args));
+        registry.register('library_rename_playlist', (args) => this.toolRenamePlaylist(args));
         registry.register('library_add_tracks', (args) => this.toolAddTracks(args));
         registry.register('library_add_folder', (args) => this.toolAddFolder(args));
         registry.register('analysis_status', () => this.toolAnalysisStatus());
@@ -460,6 +532,153 @@ export class AgentLibraryService {
             return this.resolvePlaylistTracks(playlist);
         }
         return this.resolveExplicitTracks(input.tracks as unknown);
+    }
+
+    /**
+     * B2：主进程侧的单曲详情（元数据 + 有效标签及来源）。
+     * 封面/歌词由 AgentApiController 经桥向渲染端补齐，不在本方法内访问 Electron。
+     */
+    async getTrackBase(args: Record<string, unknown>): Promise<TrackDetailBase> {
+        await this.ensureReady();
+        const fileIdRaw = readOptionalString(args, 'fileId');
+        const filePathRaw = readOptionalString(args, 'filePath');
+        const contentIdRaw = readOptionalString(args, 'contentId');
+        const fileId = fileIdRaw === undefined ? undefined : fileIdRaw.trim();
+        const filePath = filePathRaw === undefined ? undefined : filePathRaw.trim();
+        const contentId = contentIdRaw === undefined ? undefined : contentIdRaw.trim();
+        const hasFileId = fileId !== undefined && fileId.length > 0;
+        const hasFilePath = filePath !== undefined && filePath.length > 0;
+        const hasContentId = contentId !== undefined && contentId.length > 0;
+        if (!hasFileId && !hasFilePath && !hasContentId) {
+            throw new ToolError('INVALID_ARGUMENT', '必须提供 fileId、contentId 或 filePath 之一', {
+                fields: ['fileId', 'contentId', 'filePath']
+            });
+        }
+        const byId = this.buildTrackById();
+        const byPath = this.buildTrackByPath();
+        const contentCache = new Map<string, CachedTrack | null>();
+        const refs = [
+            hasFileId ? fileId : undefined,
+            hasContentId ? contentId : undefined,
+            hasFilePath ? filePath : undefined
+        ];
+        let track: CachedTrack | undefined;
+        for (const ref of refs) {
+            if (!ref) continue;
+            track = await this.resolveExplicitTrackRef(ref, byId, byPath, contentCache);
+            if (track) break;
+        }
+        if (!track) {
+            const unresolved = [hasFileId ? fileId : undefined, hasContentId ? contentId : undefined, hasFilePath ? filePath : undefined]
+                .filter((value): value is string => typeof value === 'string' && value.length > 0);
+            throw new ToolError('TRACK_NOT_FOUND', `未找到曲目：${unresolved[0]}`, {
+                unresolved,
+                ...(hasFileId ? {fileId} : {}),
+                ...(hasContentId ? {contentId} : {}),
+                ...(hasFilePath ? {filePath} : {})
+            });
+        }
+
+        const trackPath = String(track.filePath ?? '');
+        const info = this.deps.similarity.info(trackPath);
+        const override = await this.getLabelOverride(trackPath);
+        const tagState = this.buildTrackTags(info, override);
+        return {
+            track: toTrackDetailMetadata(track),
+            analyzed: info !== null,
+            tags: tagState.tags,
+            tagSource: tagState.tagSource,
+            tagSources: tagState.tagSources
+        };
+    }
+
+    /** 解析曲目引用（fileId/contentId/filePath），返回 7 字段摘要；无效引用抛 TRACK_NOT_FOUND */
+    async resolveTrackSummary(ref: unknown, field = 'track'): Promise<TrackSummary> {
+        await this.ensureReady();
+        if (typeof ref !== 'string' || ref.trim().length === 0) {
+            throw new ToolError('INVALID_ARGUMENT', `${field} 必须是非空曲目引用`, {field});
+        }
+        const byId = this.buildTrackById();
+        const byPath = this.buildTrackByPath();
+        const contentCache = new Map<string, CachedTrack | null>();
+        let track = await this.resolveExplicitTrackRef(ref, byId, byPath, contentCache);
+        if (!track && ref.trim() !== ref) {
+            track = await this.resolveExplicitTrackRef(ref.trim(), byId, byPath, contentCache);
+        }
+        if (!track) {
+            throw new ToolError('TRACK_NOT_FOUND', `未找到曲目：${ref}`, {unresolved: [ref]});
+        }
+        return toTrackSummary(track);
+    }
+
+    /** B1：收藏曲目列表（路径来自渲染端 favoriteTrackPaths；曲库匹配补全，不在曲库标 inLibrary:false） */
+    async getFavorites(args: Record<string, unknown>, rawPaths: unknown): Promise<LibraryFavoritesResult> {
+        await this.ensureReady();
+        const limit = this.readListLimit(args);
+        const seen = new Set<string>();
+        const paths: string[] = [];
+        for (const entry of Array.isArray(rawPaths) ? rawPaths : []) {
+            if (typeof entry !== 'string' || entry.trim().length === 0) continue;
+            const key = normalizePath(entry);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            paths.push(entry);
+        }
+        const byPath = this.buildTrackByPath();
+        const items: FavoriteTrackItem[] = paths.slice(0, limit).map((filePath) => {
+            const track = byPath.get(normalizePath(filePath));
+            if (track) {
+                return {...toTrackSummary(track), inLibrary: true};
+            }
+            const fileName = path.basename(filePath);
+            const stem = path.basename(filePath, path.extname(filePath));
+            return {
+                fileId: null,
+                contentId: null,
+                filePath,
+                fileName,
+                title: stem || fileName,
+                artist: '',
+                album: '',
+                duration: 0,
+                inLibrary: false
+            };
+        });
+        return {total: paths.length, limit, items};
+    }
+
+    /** B1：最近播放列表（条目来自渲染端播放历史；曲库匹配补全，含 playTime） */
+    async getRecent(args: Record<string, unknown>, rawItems: unknown): Promise<LibraryRecentResult> {
+        await this.ensureReady();
+        const limit = this.readListLimit(args);
+        const records = (Array.isArray(rawItems) ? rawItems : []).filter((item): item is Record<string, unknown> => {
+            return isRecord(item) && typeof item.filePath === 'string' && item.filePath.trim().length > 0;
+        });
+        const byPath = this.buildTrackByPath();
+        const items: RecentTrackItem[] = records.slice(0, limit).map((item) => {
+            const filePath = String(item.filePath);
+            const playTime = finiteNumberOrNull(item.playTime);
+            const track = byPath.get(normalizePath(filePath));
+            if (track) {
+                return {...toTrackSummary(track), playTime, inLibrary: true};
+            }
+            const fileName = typeof item.fileName === 'string' && item.fileName
+                ? item.fileName
+                : path.basename(filePath);
+            return {
+                fileId: typeof item.fileId === 'string' && item.fileId ? item.fileId : null,
+                contentId: null,
+                filePath,
+                fileName,
+                title: typeof item.title === 'string' ? item.title : '',
+                artist: typeof item.artist === 'string' ? item.artist : '',
+                album: typeof item.album === 'string' ? item.album : '',
+                duration: typeof item.duration === 'number' && Number.isFinite(item.duration) ? item.duration : 0,
+                playTime,
+                inLibrary: false
+            };
+        });
+        return {total: records.length, limit, items};
     }
 
     // ── 读取前准备 ──────────────────────────────────────────
@@ -951,6 +1170,253 @@ export class AgentLibraryService {
         return this.getPlaylistPayload(playlist);
     }
 
+    // ── 工具：歌单写操作（B1）────────────────────────────────
+
+    private enqueueLibraryWrite<T>(task: () => Promise<T>): Promise<T> {
+        const run = this.libraryWriteChain.then(task, task);
+        this.libraryWriteChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    /** 写盘后广播既有 library:updated（由 LibraryController 发到主窗口）；广播失败不回滚已保存的变更 */
+    private async persistAndBroadcastPlaylistChange(): Promise<void> {
+        await this.deps.libraryCacheManager.saveCache();
+        const controller = this.deps.libraryController as unknown as {
+            notifyLibraryUpdated?: () => void;
+        } | undefined;
+        if (controller && typeof controller.notifyLibraryUpdated === 'function') {
+            try {
+                controller.notifyLibraryUpdated();
+            } catch (error) {
+                console.warn('⚠️ AgentLibraryService: 广播 library:updated 失败:', errorMessage(error));
+            }
+        }
+    }
+
+    private rethrowPlaylistStoreError(error: unknown, context: Record<string, unknown>): never {
+        const message = errorMessage(error);
+        if (message.includes('歌单名称已存在')) {
+            throw new ToolError('PLAYLIST_NAME_CONFLICT', message, context);
+        }
+        if (message.includes('歌单不存在')) {
+            throw new ToolError('PLAYLIST_NOT_FOUND', message, context);
+        }
+        if (message.includes('歌曲不存在') || message.includes('歌曲已在歌单中') || message.includes('歌曲不在歌单中')) {
+            throw new ToolError('TRACK_NOT_FOUND', message, context);
+        }
+        if (message.includes('不能为空')) {
+            throw new ToolError('INVALID_ARGUMENT', message, context);
+        }
+        throw error;
+    }
+
+    private readPlaylistName(raw: string, field: string): string {
+        const name = raw.trim();
+        if (!name) {
+            throw new ToolError('INVALID_ARGUMENT', `歌单名称不能为空（${field}）`, {field});
+        }
+        if (name.length > MAX_PLAYLIST_NAME_LENGTH) {
+            throw new ToolError('INVALID_ARGUMENT', `歌单名称不能超过 ${MAX_PLAYLIST_NAME_LENGTH} 个字符`, {
+                field,
+                maxLength: MAX_PLAYLIST_NAME_LENGTH
+            });
+        }
+        return name;
+    }
+
+    /** 读取 add/remove 的 track 或 tracks（恰好一个）：返回原始引用字符串数组 */
+    private readPlaylistTrackRefs(args: Record<string, unknown>): string[] {
+        const hasTrack = args.track !== undefined;
+        const hasTracks = args.tracks !== undefined;
+        if (hasTrack === hasTracks) {
+            throw new ToolError('INVALID_ARGUMENT', '必须且只能提供 track 或 tracks 之一', {
+                fields: ['track', 'tracks']
+            });
+        }
+        let rawRefs: unknown[];
+        if (hasTrack) {
+            rawRefs = [args.track];
+        } else {
+            if (!Array.isArray(args.tracks)) {
+                throw new ToolError('INVALID_ARGUMENT', 'tracks 必须是字符串数组', {field: 'tracks'});
+            }
+            rawRefs = args.tracks;
+        }
+        if (rawRefs.length === 0) {
+            throw new ToolError('INVALID_ARGUMENT', '曲目引用列表不能为空', {field: 'tracks'});
+        }
+        if (rawRefs.length > MAX_PLAYLIST_TRACK_REFS) {
+            throw new ToolError('INVALID_ARGUMENT', `tracks 一次最多 ${MAX_PLAYLIST_TRACK_REFS} 个`, {
+                field: 'tracks',
+                maxItems: MAX_PLAYLIST_TRACK_REFS
+            });
+        }
+        return rawRefs.map((ref, index) => {
+            if (typeof ref !== 'string' || ref.trim().length === 0) {
+                throw new ToolError('INVALID_ARGUMENT', `曲目引用[${index}] 必须是非空字符串`, {index});
+            }
+            return ref;
+        });
+    }
+
+    /** 整批解析曲目引用（fileId 精确 → filePath 归一化）；任一失败整次拒绝且不修改歌单 */
+    private resolveTracksForPlaylistWrite(refs: readonly string[]): CachedTrack[] {
+        const byId = this.buildTrackById();
+        const byPath = this.buildTrackByPath();
+        const resolved: CachedTrack[] = [];
+        const unresolved: string[] = [];
+        for (const ref of refs) {
+            const trimmed = ref.trim();
+            const track = byId.get(ref)
+                ?? byPath.get(normalizePath(ref))
+                ?? (trimmed !== ref ? byId.get(trimmed) : undefined)
+                ?? (trimmed !== ref ? byPath.get(normalizePath(trimmed)) : undefined);
+            if (track) resolved.push(track);
+            else unresolved.push(ref);
+        }
+        if (unresolved.length > 0) {
+            throw new ToolError('TRACK_NOT_FOUND', `有 ${unresolved.length} 个曲目引用无法解析`, {unresolved});
+        }
+        return resolved;
+    }
+
+    private async toolCreatePlaylist(args: Record<string, unknown>): Promise<LibraryCreatePlaylistResult> {
+        await this.ensureReady();
+        const name = this.readPlaylistName(readRequiredString(args, 'name'), 'name');
+        const rawDescription = readOptionalString(args, 'description') ?? '';
+        const description = rawDescription.trim();
+        if (description.length > MAX_PLAYLIST_DESCRIPTION_LENGTH) {
+            throw new ToolError('INVALID_ARGUMENT', `description 不能超过 ${MAX_PLAYLIST_DESCRIPTION_LENGTH} 个字符`, {
+                field: 'description',
+                maxLength: MAX_PLAYLIST_DESCRIPTION_LENGTH
+            });
+        }
+        return this.enqueueLibraryWrite(async () => {
+            const duplicate = this.deps.libraryCacheManager.getAllPlaylists().find((item) => item.name === name);
+            if (duplicate) {
+                throw new ToolError('PLAYLIST_NAME_CONFLICT', `歌单名称已存在：${name}`, {
+                    name,
+                    playlistId: duplicate.id
+                });
+            }
+            let playlist: Playlist;
+            try {
+                playlist = this.deps.libraryCacheManager.createPlaylist(name, description);
+            } catch (error) {
+                this.rethrowPlaylistStoreError(error, {name});
+            }
+            await this.persistAndBroadcastPlaylistChange();
+            return {playlist: toPlaylistWriteSummary(playlist!)};
+        });
+    }
+
+    private async toolAddToPlaylist(args: Record<string, unknown>): Promise<LibraryAddToPlaylistResult> {
+        await this.ensureReady();
+        const playlistRef = args.playlist;
+        if (playlistRef === undefined) {
+            throw new ToolError('INVALID_ARGUMENT', '缺少参数 playlist', {field: 'playlist'});
+        }
+        const refs = this.readPlaylistTrackRefs(args);
+        return this.enqueueLibraryWrite(async () => {
+            const playlist = this.resolvePlaylistRef(playlistRef);
+            const tracks = this.resolveTracksForPlaylistWrite(refs);
+            const seen = new Set<string>(Array.isArray(playlist.trackIds) ? playlist.trackIds : []);
+            const added: TrackSummary[] = [];
+            const skipped: PlaylistTrackSkip[] = [];
+            for (const track of tracks) {
+                const summary = toTrackSummary(track);
+                if (seen.has(track.fileId)) {
+                    skipped.push({
+                        fileId: track.fileId,
+                        filePath: summary.filePath,
+                        title: summary.title,
+                        reason: 'already_in_playlist'
+                    });
+                    continue;
+                }
+                try {
+                    this.deps.libraryCacheManager.addTrackToPlaylist(playlist.id, track.fileId);
+                } catch (error) {
+                    this.rethrowPlaylistStoreError(error, {playlistId: playlist.id, trackId: track.fileId});
+                }
+                seen.add(track.fileId);
+                added.push(summary);
+            }
+            const changed = added.length > 0;
+            if (changed) await this.persistAndBroadcastPlaylistChange();
+            return {playlist: toPlaylistWriteSummary(playlist), added, skipped, changed};
+        });
+    }
+
+    private async toolRemoveFromPlaylist(args: Record<string, unknown>): Promise<LibraryRemoveFromPlaylistResult> {
+        await this.ensureReady();
+        const playlistRef = args.playlist;
+        if (playlistRef === undefined) {
+            throw new ToolError('INVALID_ARGUMENT', '缺少参数 playlist', {field: 'playlist'});
+        }
+        const refs = this.readPlaylistTrackRefs(args);
+        return this.enqueueLibraryWrite(async () => {
+            const playlist = this.resolvePlaylistRef(playlistRef);
+            const tracks = this.resolveTracksForPlaylistWrite(refs);
+            const present = new Set<string>(Array.isArray(playlist.trackIds) ? playlist.trackIds : []);
+            const removed: TrackSummary[] = [];
+            const skipped: PlaylistTrackSkip[] = [];
+            for (const track of tracks) {
+                const summary = toTrackSummary(track);
+                if (!present.has(track.fileId)) {
+                    skipped.push({
+                        fileId: track.fileId,
+                        filePath: summary.filePath,
+                        title: summary.title,
+                        reason: 'not_in_playlist'
+                    });
+                    continue;
+                }
+                try {
+                    this.deps.libraryCacheManager.removeTrackFromPlaylist(playlist.id, track.fileId);
+                } catch (error) {
+                    this.rethrowPlaylistStoreError(error, {playlistId: playlist.id, trackId: track.fileId});
+                }
+                present.delete(track.fileId);
+                removed.push(summary);
+            }
+            const changed = removed.length > 0;
+            if (changed) await this.persistAndBroadcastPlaylistChange();
+            return {playlist: toPlaylistWriteSummary(playlist), removed, skipped, changed};
+        });
+    }
+
+    private async toolRenamePlaylist(args: Record<string, unknown>): Promise<LibraryRenamePlaylistResult> {
+        await this.ensureReady();
+        const playlistRef = args.playlist;
+        if (playlistRef === undefined) {
+            throw new ToolError('INVALID_ARGUMENT', '缺少参数 playlist', {field: 'playlist'});
+        }
+        const newName = this.readPlaylistName(readRequiredString(args, 'newName'), 'newName');
+        return this.enqueueLibraryWrite(async () => {
+            const playlist = this.resolvePlaylistRef(playlistRef);
+            if (playlist.name === newName) {
+                return {playlist: toPlaylistWriteSummary(playlist), changed: false};
+            }
+            const duplicate = this.deps.libraryCacheManager.getAllPlaylists()
+                .find((item) => item.id !== playlist.id && item.name === newName);
+            if (duplicate) {
+                throw new ToolError('PLAYLIST_NAME_CONFLICT', `歌单名称已存在：${newName}`, {
+                    name: newName,
+                    playlistId: duplicate.id
+                });
+            }
+            let updated: Playlist;
+            try {
+                updated = this.deps.libraryCacheManager.renamePlaylist(playlist.id, newName);
+            } catch (error) {
+                this.rethrowPlaylistStoreError(error, {playlistId: playlist.id, newName});
+            }
+            await this.persistAndBroadcastPlaylistChange();
+            return {playlist: toPlaylistWriteSummary(updated! ?? playlist), changed: true};
+        });
+    }
+
     private getPlaylistByIdOrThrow(id: string): Playlist {
         const playlist = this.deps.libraryCacheManager.getPlaylistById(id);
         if (!playlist) {
@@ -1067,6 +1533,91 @@ export class AgentLibraryService {
         const byPath = this.buildTrackByPath();
         const track = await this.resolveExplicitTrackRef(ref, byId, byPath, new Map());
         return track ?? null;
+    }
+
+    private async getLabelOverride(filePath: string): Promise<LabelOverride | null> {
+        const overrides = (this.deps.similarity as unknown as {
+            overrides?: {get?: (path: string) => Promise<LabelOverride | null>};
+        }).overrides;
+        if (!overrides || typeof overrides.get !== 'function') return null;
+        try {
+            return await overrides.get(filePath);
+        } catch {
+            return null;
+        }
+    }
+
+    /** 有效标签 = SimilarityService（已叠加覆盖）打底，再用 LabelOverrideService 的字段逐项覆盖并记录来源 */
+    private buildTrackTags(
+        info: RadioTrack | null,
+        override: LabelOverride | null
+    ): {tags: TrackTagValues | null; tagSource: TrackTagSource; tagSources: TrackTagSources} {
+        const values: TrackTagValues = {
+            style: null,
+            mood: null,
+            tempo: null,
+            keyIndex: null,
+            keyName: null,
+            keyMode: null,
+            valence: null,
+            arousal: null
+        };
+        const sources: TrackTagSources = {
+            style: 'none',
+            mood: 'none',
+            tempo: 'none',
+            keyIndex: 'none',
+            keyName: 'none',
+            keyMode: 'none',
+            valence: 'none',
+            arousal: 'none'
+        };
+
+        if (override) {
+            const manualFields: Array<keyof Pick<TrackTagValues, 'style' | 'mood' | 'valence' | 'arousal'>> = [
+                'style', 'mood', 'valence', 'arousal'
+            ];
+            for (const field of manualFields) {
+                const value = override[field];
+                if (value === undefined || value === null) continue;
+                if (typeof value === 'string' || typeof value === 'number') {
+                    values[field] = value as never;
+                    sources[field] = 'manual';
+                }
+            }
+        }
+
+        if (info) {
+            for (const field of TAG_FIELDS) {
+                if (sources[field] === 'manual') continue;
+                const value = (info as unknown as Record<string, unknown>)[field];
+                if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) {
+                    values[field] = value as never;
+                    sources[field] = 'analyzed';
+                }
+            }
+        }
+
+        const tagSource: TrackTagSource = TAG_FIELDS.some((field) => sources[field] === 'manual')
+            ? 'manual'
+            : TAG_FIELDS.some((field) => sources[field] === 'analyzed')
+                ? 'analyzed'
+                : 'none';
+        const hasAny = tagSource !== 'none';
+        return {tags: hasAny ? values : null, tagSource, tagSources: sources};
+    }
+
+    private readListLimit(args: Record<string, unknown>): number {
+        const raw = readOptionalInteger(args, 'limit');
+        const limit = raw === undefined ? DEFAULT_LIST_LIMIT : raw;
+        if (limit < 1 || limit > MAX_LIST_LIMIT) {
+            throw new ToolError('INVALID_ARGUMENT', `limit 必须在 1..${MAX_LIST_LIMIT} 之间`, {
+                field: 'limit',
+                min: 1,
+                max: MAX_LIST_LIMIT
+            });
+        }
+        return limit;
     }
 
     private getPlaylistPayload(playlist: Playlist): GetPlaylistResult {

@@ -71,6 +71,12 @@ class PlaylistDetailPage extends Component {
 
         this.setupElements();
         this.setupSettingsListener();
+        // 其他入口（如 Agent 工具）修改歌单后主进程广播 library:updated：
+        // 当前可见的歌单详情页重新拉取曲目与名称，保证与侧边栏歌单列表同步
+        this.addAPIEventListenerManaged('libraryUpdated', () => {
+            if (!this.isVisible || !this.currentPlaylist) return;
+            void this.refreshFromLibraryUpdate();
+        });
     }
 
     async show(playlist: PlaylistDetail): Promise<void> {
@@ -561,6 +567,11 @@ class PlaylistDetailPage extends Component {
             this.currentPlaylist.trackCount = 0;
             this.render();
         }
+    }
+
+    private async refreshFromLibraryUpdate(): Promise<void> {
+        if (!this.isVisible || !this.currentPlaylist) return;
+        await this.loadPlaylistTracks();
     }
 
     renderTrackList(): string {

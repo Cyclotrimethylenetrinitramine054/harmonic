@@ -19,6 +19,12 @@ const DIST = BUILD_DIR;
 const {AgentLibraryService} = require(path.join(DIST, 'agent', 'AgentLibraryService.js'));
 const {ToolRegistry} = require(path.join(DIST, 'agent', 'ToolRegistry.js'));
 const {SimilarityService} = require(path.join(DIST, 'services', 'radio', 'SimilarityService.js'));
+const {
+    MAX_TRACK_LYRICS_CHARS,
+    normalizeTrackAssets,
+    normalizeTrackCover,
+    normalizeTrackLyrics
+} = require(path.join(DIST, 'agent', 'libraryTrackAssets.js'));
 
 const FIXTURES = path.join(WORK_DIR, 'library-fixtures');
 const CASE_DIR = path.join(FIXTURES, 'case');
@@ -201,6 +207,8 @@ class FakeCacheManager {
         this.playlists = playlists;
         this.scannedDirectories = scannedDirectories;
         this.loadCacheCalls = 0;
+        this.saveCalls = 0;
+        this.playlistSeq = 0;
         this.onLoad = null;
         this.ignore = new Set();
     }
@@ -214,6 +222,54 @@ class FakeCacheManager {
     getPlaylistById(id) { return this.playlists.find((p) => p.id === id); }
     getTrackByFileId(id) { return this.tracks.find((t) => t.fileId === id); }
     getTrackByPath(filePath) { return this.tracks.find((t) => t.filePath === filePath); }
+    async saveCache() { this.saveCalls++; }
+    createPlaylist(name, description = '') {
+        if (!name || !name.trim()) throw new Error('歌单名称不能为空');
+        if (!Array.isArray(this.playlists)) this.playlists = [];
+        if (this.playlists.find((p) => p.name === name.trim())) throw new Error('歌单名称已存在');
+        const playlist = {
+            id: `gen-p${++this.playlistSeq}`,
+            name: name.trim(),
+            description: description.trim(),
+            trackIds: [],
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+        };
+        this.playlists.push(playlist);
+        return playlist;
+    }
+    renamePlaylist(playlistId, newName) {
+        if (!newName || !newName.trim()) throw new Error('歌单名称不能为空');
+        const playlist = this.getPlaylistById(playlistId);
+        if (!playlist) throw new Error('歌单不存在');
+        if (this.playlists.find((p) => p.id !== playlistId && p.name === newName.trim())) {
+            throw new Error('歌单名称已存在');
+        }
+        playlist.name = newName.trim();
+        playlist.updatedAt = Date.now();
+        return playlist;
+    }
+    addTrackToPlaylist(playlistId, trackFileId) {
+        const playlist = this.getPlaylistById(playlistId);
+        if (!playlist) throw new Error('歌单不存在');
+        const track = this.tracks.find((t) => t.fileId === trackFileId);
+        if (!track) throw new Error('歌曲不存在');
+        if (!Array.isArray(playlist.trackIds)) playlist.trackIds = [];
+        if (playlist.trackIds.includes(trackFileId)) throw new Error('歌曲已在歌单中');
+        playlist.trackIds.push(trackFileId);
+        playlist.updatedAt = Date.now();
+        return playlist;
+    }
+    removeTrackFromPlaylist(playlistId, trackFileId) {
+        const playlist = this.getPlaylistById(playlistId);
+        if (!playlist) throw new Error('歌单不存在');
+        if (!Array.isArray(playlist.trackIds)) playlist.trackIds = [];
+        const index = playlist.trackIds.indexOf(trackFileId);
+        if (index === -1) throw new Error('歌曲不在歌单中');
+        playlist.trackIds.splice(index, 1);
+        playlist.updatedAt = Date.now();
+        return playlist;
+    }
 }
 
 function makePlaylists() {
@@ -236,7 +292,12 @@ class FakeLibraryController {
         this.scanFailDirs = new Set(['ScanFail']);
         this.scanCalls = 0;
         this.metaCalls = 0;
+        this.broadcastCalls = 0;
         this.seq = 0;
+    }
+    notifyLibraryUpdated() {
+        this.broadcastCalls++;
+        this.lastBroadcastTracks = this.manager.getAllTracks();
     }
     async getTrackMetadata(filePath) {
         this.metaCalls++;
@@ -442,11 +503,16 @@ async function main() {
 
     await group('注册与参数 schema', async () => {
         for (const name of ['library_get_folders', 'library_search_tracks', 'library_similar_tracks', 'library_list_playlists', 'library_get_playlist',
+            'library_create_playlist', 'library_add_to_playlist', 'library_remove_from_playlist', 'library_rename_playlist',
             'library_add_tracks', 'library_add_folder', 'analysis_status', 'analysis_run']) {
             ok(`registered ${name}`, registry.has(name));
         }
         ok('system_info 不由 W2 注册', !registry.has('system_info'));
         ok('playlist_play 不由 W2 注册', !registry.has('playlist_play'));
+        ok('library_get_track 经桥注册在 AgentApiController', !registry.has('library_get_track'));
+        ok('library_get_favorites 经桥注册在 AgentApiController', !registry.has('library_get_favorites'));
+        ok('library_get_recent 经桥注册在 AgentApiController', !registry.has('library_get_recent'));
+        ok('library_set_favorite 经桥注册在 AgentApiController', !registry.has('library_set_favorite'));
         const extra = await errorOf('library_search_tracks', {bogus: 1});
         eq('未知参数 → INVALID_ARGUMENT', extra.code, 'INVALID_ARGUMENT');
         const limit0 = await errorOf('library_search_tracks', {limit: 0});
@@ -459,6 +525,12 @@ async function main() {
         eq('get_playlist id+name → INVALID_ARGUMENT', both.code, 'INVALID_ARGUMENT');
         const badFolderArg = await errorOf('library_get_folders', {x: 1});
         eq('get_folders 额外参数 → INVALID_ARGUMENT', badFolderArg.code, 'INVALID_ARGUMENT');
+        eq('create_playlist 缺 name → INVALID_ARGUMENT', (await errorOf('library_create_playlist', {})).code, 'INVALID_ARGUMENT');
+        eq('create_playlist 未知参数 → INVALID_ARGUMENT', (await errorOf('library_create_playlist', {name: 'x', bogus: 1})).code, 'INVALID_ARGUMENT');
+        eq('add_to_playlist 缺 playlist → INVALID_ARGUMENT', (await errorOf('library_add_to_playlist', {track: 'id-a'})).code, 'INVALID_ARGUMENT');
+        eq('add_to_playlist tracks 空数组 → INVALID_ARGUMENT', (await errorOf('library_add_to_playlist', {playlist: 'p1', tracks: []})).code, 'INVALID_ARGUMENT');
+        eq('remove_from_playlist 缺 playlist → INVALID_ARGUMENT', (await errorOf('library_remove_from_playlist', {track: 'id-a'})).code, 'INVALID_ARGUMENT');
+        eq('rename_playlist 缺 newName → INVALID_ARGUMENT', (await errorOf('library_rename_playlist', {playlist: 'p1'})).code, 'INVALID_ARGUMENT');
     });
 
     await group('ensureReady / loadCache 只读一次', async () => {
@@ -1020,6 +1092,342 @@ async function main() {
         const refused = await dataOf('analysis_run', {});
         eq('run() 返回 started:false 时原样返回', [refused.started, refused.status.environment.state], [false, 'not-found']);
         analysisController.reset();
+    });
+
+    await group('P1 歌单写操作（B1）', async () => {
+        const create = (args) => dataOf('library_create_playlist', args);
+        const add = (args) => dataOf('library_add_to_playlist', args);
+        const remove = (args) => dataOf('library_remove_from_playlist', args);
+        const rename = (args) => dataOf('library_rename_playlist', args);
+        const savesBefore = manager.saveCalls;
+        const broadcastsBefore = libraryController.broadcastCalls;
+
+        // create：校验 / 重名 / 摘要 / 保存与广播
+        eq('create 空 name → INVALID_ARGUMENT', (await errorOf('library_create_playlist', {name: '   '})).code, 'INVALID_ARGUMENT');
+        const dupErr = await errorOf('library_create_playlist', {name: 'Road Trip'});
+        eq('create 重名 → PLAYLIST_NAME_CONFLICT', dupErr.code, 'PLAYLIST_NAME_CONFLICT');
+        ok('重名错误 details 含已有歌单 id 与 name',
+            Boolean(dupErr.details) && dupErr.details.playlistId === 'p1' && dupErr.details.name === 'Road Trip', dupErr.details);
+        eq('create 重名不写盘不广播', [manager.saveCalls, libraryController.broadcastCalls], [savesBefore, broadcastsBefore]);
+
+        const created = await create({name: '  Commute  ', description: '  to work  '});
+        eq('create 返回歌单摘要字段恰好 6 个', Object.keys(created.playlist).sort(),
+            ['createdAt', 'description', 'id', 'name', 'trackCount', 'updatedAt']);
+        eq('create 摘要（trim 名称/描述、空歌单）', [created.playlist.name, created.playlist.description, created.playlist.trackCount],
+            ['Commute', 'to work', 0]);
+        ok('create 生成 id 与时间戳', typeof created.playlist.id === 'string' && created.playlist.id.length > 0
+            && typeof created.playlist.createdAt === 'number' && typeof created.playlist.updatedAt === 'number', created.playlist);
+        eq('create 保存缓存并广播 library:updated', [manager.saveCalls, libraryController.broadcastCalls],
+            [savesBefore + 1, broadcastsBefore + 1]);
+        ok('广播载荷为曲库全部曲目', Array.isArray(libraryController.lastBroadcastTracks)
+            && libraryController.lastBroadcastTracks.length === manager.tracks.length);
+        const commuteId = created.playlist.id;
+        const commuteDetail = await dataOf('library_get_playlist', {id: commuteId});
+        eq('新歌单可被 library_get_playlist 读取', [commuteDetail.playlist.name, commuteDetail.tracks.length, commuteDetail.missingTrackIds],
+            ['Commute', 0, []]);
+
+        // add：按 fileId / 归一化路径 / 批量去重跳过 / 未解析原子失败 / 保存广播
+        const save0 = manager.saveCalls;
+        const bcast0 = libraryController.broadcastCalls;
+        const add1 = await add({playlist: commuteId, track: 'id-a'});
+        eq('add 返回 added/skipped/changed', [ids(add1.added), add1.skipped, add1.changed], [['id-a'], [], true]);
+        eq('add 后摘要 trackCount=1', add1.playlist.trackCount, 1);
+        eq('add 保存并广播', [manager.saveCalls, libraryController.broadcastCalls], [save0 + 1, bcast0 + 1]);
+
+        const save1 = manager.saveCalls;
+        const bcast1 = libraryController.broadcastCalls;
+        const aVariant = A_PATH.replace(/\\/g, '/').toUpperCase();
+        const add2 = await add({playlist: 'Commute', tracks: [aVariant, 'id-b', 'id-a']});
+        eq('add 批量：路径归一化解析 + 跳过重复', [ids(add2.added), add2.changed], [['id-b'], true]);
+        eq('add 批量 skipped 两条（已存在）', add2.skipped.map((item) => [item.fileId, item.reason]),
+            [['id-a', 'already_in_playlist'], ['id-a', 'already_in_playlist']]);
+        eq('add 批量保存并广播', [manager.saveCalls, libraryController.broadcastCalls], [save1 + 1, bcast1 + 1]);
+        eq('add 后 trackCount=2', add2.playlist.trackCount, 2);
+
+        const add3 = await add({playlist: {name: 'commute'}, track: 'id-a'});
+        eq('重复添加幂等：changed=false、无新增、跳过一条',
+            [add3.changed, add3.added.length, add3.skipped.length, add3.skipped[0].reason], [false, 0, 1, 'already_in_playlist']);
+        eq('无变更不写盘不广播', [manager.saveCalls, libraryController.broadcastCalls], [save1 + 1, bcast1 + 1]);
+
+        const addMissing = await errorOf('library_add_to_playlist', {playlist: 'Commute', tracks: ['id-c', 'no-such', 'id-c']});
+        eq('add 含未解析引用 → TRACK_NOT_FOUND', addMissing.code, 'TRACK_NOT_FOUND');
+        eq('details.unresolved 保序', addMissing.details.unresolved, ['no-such']);
+        eq('add 失败不修改歌单/不写盘', [(await dataOf('library_get_playlist', {id: commuteId})).tracks.length, manager.saveCalls], [2, save1 + 1]);
+
+        eq('add track+tracks 同时提供 → INVALID_ARGUMENT',
+            (await errorOf('library_add_to_playlist', {playlist: 'Commute', track: 'id-a', tracks: ['id-b']})).code, 'INVALID_ARGUMENT');
+        eq('add 都不提供 → INVALID_ARGUMENT', (await errorOf('library_add_to_playlist', {playlist: 'Commute'})).code, 'INVALID_ARGUMENT');
+        eq('add 未知歌单 id → PLAYLIST_NOT_FOUND',
+            (await errorOf('library_add_to_playlist', {playlist: {id: 'nope'}, track: 'id-a'})).code, 'PLAYLIST_NOT_FOUND');
+        eq('add 歧义歌单名 → PLAYLIST_AMBIGUOUS',
+            (await errorOf('library_add_to_playlist', {playlist: 'BETA MIX', track: 'id-a'})).code, 'PLAYLIST_AMBIGUOUS');
+        const addObj = await add({playlist: {id: 'p4'}, track: 'id-c'});
+        eq('add 对象 {id} 解析', [ids(addObj.added), addObj.playlist.id], [['id-c'], 'p4']);
+
+        // remove：移除 / 幂等跳过 / 未解析原子失败
+        const save2 = manager.saveCalls;
+        const bcast2 = libraryController.broadcastCalls;
+        const rem1 = await remove({playlist: 'Commute', track: 'id-a'});
+        eq('remove 成功：removed/skipped/changed/trackCount', [ids(rem1.removed), rem1.skipped, rem1.changed, rem1.playlist.trackCount],
+            [['id-a'], [], true, 1]);
+        eq('remove 保存并广播', [manager.saveCalls, libraryController.broadcastCalls], [save2 + 1, bcast2 + 1]);
+        const rem2 = await remove({playlist: 'Commute', tracks: ['id-a', 'id-b']});
+        eq('remove 混合：不在歌单的进 skipped、在歌单的移除', [rem2.changed, ids(rem2.removed), rem2.skipped.map((item) => [item.fileId, item.reason])],
+            [true, ['id-b'], [['id-a', 'not_in_playlist']]]);
+        eq('remove 后 trackCount=0', rem2.playlist.trackCount, 0);
+        const save3 = manager.saveCalls;
+        const bcast3 = libraryController.broadcastCalls;
+        const rem3 = await remove({playlist: 'Commute', track: 'id-b'});
+        eq('remove 重复移除：changed=false 不写盘不广播',
+            [rem3.changed, rem3.removed.length, rem3.skipped[0].reason, manager.saveCalls, libraryController.broadcastCalls],
+            [false, 0, 'not_in_playlist', save3, bcast3]);
+        const remMissing = await errorOf('library_remove_from_playlist', {playlist: 'Commute', tracks: ['id-b', 'ghost']});
+        eq('remove 含未解析引用 → TRACK_NOT_FOUND 且不修改', [remMissing.code, manager.saveCalls], ['TRACK_NOT_FOUND', save3]);
+        eq('remove 歧义歌单名 → PLAYLIST_AMBIGUOUS',
+            (await errorOf('library_remove_from_playlist', {playlist: 'BETA MIX', track: 'id-a'})).code, 'PLAYLIST_AMBIGUOUS');
+
+        // rename：成功 / 同名幂等 / 重名冲突 / 错误
+        const ren1 = await rename({playlist: 'Commute', newName: ' Home '});
+        eq('rename 成功：新名称 + changed', [ren1.playlist.id, ren1.playlist.name, ren1.changed], [commuteId, 'Home', true]);
+        eq('rename 保存并广播', [manager.saveCalls, libraryController.broadcastCalls], [save3 + 1, bcast3 + 1]);
+        const homeDetail = await dataOf('library_get_playlist', {name: 'Home'});
+        eq('rename 后按新名可查', homeDetail.playlist.id, commuteId);
+        eq('rename 后旧名不存在', (await errorOf('library_get_playlist', {name: 'Commute'})).code, 'PLAYLIST_NOT_FOUND');
+        const renSame = await rename({playlist: {id: commuteId}, newName: '  Home  '});
+        eq('rename 同名（含空格）幂等 changed=false', [renSame.changed, renSame.playlist.name], [false, 'Home']);
+        eq('rename 同名不写盘不广播', [manager.saveCalls, libraryController.broadcastCalls], [save3 + 1, bcast3 + 1]);
+        const renDup = await errorOf('library_rename_playlist', {playlist: 'Home', newName: 'Road Trip'});
+        eq('rename 重名 → PLAYLIST_NAME_CONFLICT', renDup.code, 'PLAYLIST_NAME_CONFLICT');
+        eq('rename 重名不修改', (await dataOf('library_get_playlist', {id: commuteId})).playlist.name, 'Home');
+        eq('rename 新名空 → INVALID_ARGUMENT',
+            (await errorOf('library_rename_playlist', {playlist: 'Home', newName: '   '})).code, 'INVALID_ARGUMENT');
+        eq('rename 未知歌单 → PLAYLIST_NOT_FOUND',
+            (await errorOf('library_rename_playlist', {playlist: 'nope', newName: 'X'})).code, 'PLAYLIST_NOT_FOUND');
+
+        // clientRequestId 幂等 + FIFO 并发
+        const idem1 = await create({name: 'IdemList', clientRequestId: 'pl-idem-1'});
+        const idem2 = await create({name: 'IdemList', clientRequestId: 'pl-idem-1'});
+        eq('create clientRequestId 重放返回同一结果', idem2, idem1);
+        eq('重名歌单只有一份', manager.playlists.filter((p) => p.name === 'IdemList').length, 1);
+        eq('同键异参 → INVALID_ARGUMENT/IDEMPOTENCY_KEY_CONFLICT',
+            (await errorOf('library_create_playlist', {name: 'Other', clientRequestId: 'pl-idem-1'})).details.reason,
+            'IDEMPOTENCY_KEY_CONFLICT');
+        const savesBeforeFifo = manager.saveCalls;
+        const fifo = await Promise.all([
+            add({playlist: 'IdemList', track: 'id-a'}),
+            add({playlist: 'IdemList', track: 'id-b'}),
+            add({playlist: 'IdemList', track: 'id-c'})
+        ]);
+        ok('并发三个 add 全部成功', fifo.every((result) => result && result.changed === true), fifo);
+        const idemDetail = await dataOf('library_get_playlist', {name: 'IdemList'});
+        eq('FIFO 串行后歌单顺序稳定为 A/B/C', ids(idemDetail.tracks), ['id-a', 'id-b', 'id-c']);
+        eq('并发三次各保存一次', manager.saveCalls - savesBeforeFifo, 3);
+        const playable = await service.resolvePlaylistForPlay({playlist: 'IdemList'});
+        eq('新建并加曲后的歌单可被 playlist_play 解析', ids(playable.tracks), ['id-a', 'id-b', 'id-c']);
+    });
+
+    await group('P1 单曲详情（B2 主进程侧）：元数据 + 标签来源', async () => {
+        const baseA = await service.getTrackBase({fileId: 'id-a'});
+        eq('详情字段集合（主进程侧不含 cover/lyrics）', Object.keys(baseA).sort(), ['analyzed', 'tagSource', 'tagSources', 'tags', 'track']);
+        eq('A 元数据核心字段', {
+            fileId: baseA.track.fileId, filePath: baseA.track.filePath, fileName: baseA.track.fileName,
+            title: baseA.track.title, artist: baseA.track.artist, album: baseA.track.album,
+            genre: baseA.track.genre, year: baseA.track.year, duration: baseA.track.duration,
+            format: baseA.track.format, hasCover: baseA.track.hasCover, addedAt: baseA.track.addedAt
+        }, {
+            fileId: 'id-a', filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1',
+            genre: 'Rock, Alt', year: 2020, duration: 200, format: 'mp3', hasCover: false, addedAt: 1000
+        });
+        eq('元数据恰好 19 个字段', Object.keys(baseA.track).sort(), [
+            'addedAt', 'album', 'albumArtist', 'artist', 'bitrate', 'disc', 'duration', 'fileId', 'fileName',
+            'filePath', 'fileSize', 'format', 'genre', 'hasCover', 'lastModified', 'sampleRate', 'title', 'track', 'year'
+        ]);
+        eq('A 有效标签为覆盖后值', baseA.tags,
+            {style: 'pop', mood: 'happy', tempo: 120, keyIndex: 0, keyName: 'C', keyMode: 'major', valence: 0.25, arousal: 0.2});
+        eq('A 字段来源（仅 valence=manual）', baseA.tagSources,
+            {style: 'analyzed', mood: 'analyzed', tempo: 'analyzed', keyIndex: 'analyzed', keyName: 'analyzed', keyMode: 'analyzed', valence: 'manual', arousal: 'analyzed'});
+        eq('A 总来源 manual / analyzed=true', [baseA.tagSource, baseA.analyzed], ['manual', true]);
+
+        const baseB = await service.getTrackBase({fileId: 'id-b'});
+        eq('B 覆盖 4 项来源为 manual', [baseB.tagSources.style, baseB.tagSources.mood, baseB.tagSources.valence, baseB.tagSources.arousal],
+            ['manual', 'manual', 'manual', 'manual']);
+        eq('B tempo/key 仍为 analyzed / 总来源 manual', [baseB.tagSources.tempo, baseB.tagSources.keyName, baseB.tagSource],
+            ['analyzed', 'analyzed', 'manual']);
+        eq('B 有效值', baseB.tags, {style: 'jazz', mood: 'calm', tempo: 90, keyIndex: 9, keyName: 'A', keyMode: 'minor', valence: -0.1, arousal: 0.9});
+
+        const ePathVariant = E_PATH.replace(/\\/g, '/').toUpperCase();
+        const baseE = await service.getTrackBase({filePath: ePathVariant});
+        eq('filePath 归一化（大小写/斜杠）可解析', baseE.track.fileId, 'id-e');
+        eq('E 全部来源 analyzed', [baseE.tagSource, Object.values(baseE.tagSources).every((value) => value === 'analyzed')], ['analyzed', true]);
+        eq('E 有效值', baseE.tags, {style: 'pop', mood: 'happy', tempo: 110, keyIndex: 0, keyName: 'C', keyMode: 'major', valence: 0.5, arousal: 0.4});
+
+        const baseC = await service.getTrackBase({fileId: 'id-c'});
+        eq('未分析 C：analyzed=false tags=null tagSource=none', [baseC.analyzed, baseC.tags, baseC.tagSource], [false, null, 'none']);
+        eq('C tagSources 全部 none', Object.values(baseC.tagSources).every((value) => value === 'none'), true);
+
+        const both = await service.getTrackBase({fileId: 'id-a', filePath: D_PATH});
+        eq('同时提供 fileId/filePath：fileId 优先', both.track.fileId, 'id-a');
+        const fallback = await service.getTrackBase({fileId: 'nope', filePath: A_PATH});
+        eq('fileId 未命中回退 filePath', fallback.track.fileId, 'id-a');
+        eq('无效 fileId → TRACK_NOT_FOUND', (await (async () => {
+            try { await service.getTrackBase({fileId: 'nope'}); return 'ok'; } catch (error) { return error.code; }
+        })()), 'TRACK_NOT_FOUND');
+        eq('无 fileId/filePath → INVALID_ARGUMENT', (await (async () => {
+            try { await service.getTrackBase({}); return 'ok'; } catch (error) { return error.code; }
+        })()), 'INVALID_ARGUMENT');
+        eq('空白 fileId/filePath → INVALID_ARGUMENT', (await (async () => {
+            try { await service.getTrackBase({fileId: '  ', filePath: ''}); return 'ok'; } catch (error) { return error.code; }
+        })()), 'INVALID_ARGUMENT');
+
+        // 全字段探针（独立 service，不污染主 fixture）
+        const probeTrack = {
+            fileId: 'probe-1', filePath: path.join(MUSIC, 'Probe.flac'), fileName: 'Probe.flac',
+            fileSize: 987654, lastModified: 111222, addedToCache: 333444, hasCover: true,
+            title: 'Probe', artist: 'P', album: 'PA', albumArtist: 'Album Artist', genre: ['Jazz', 'Fusion'],
+            year: 2023, trackNumber: 7, diskNumber: 2, duration: 123.4, bitrate: 900000, sampleRate: 48000,
+            format: 'FLAC', contentId: `sha256:${'c'.repeat(64)}`
+        };
+        const probeManager = new FakeCacheManager([probeTrack], [], []);
+        const probeService = new AgentLibraryService({
+            libraryCacheManager: probeManager,
+            similarity: new SimilarityService(RADIO_DIR),
+            libraryController: new FakeLibraryController(probeManager),
+            settingsController: new FakeSettingsController([]),
+            analysisController: new FakeAnalysisController(),
+            userDataDir: USER_DATA
+        });
+        const probe = await probeService.getTrackBase({filePath: probeTrack.filePath});
+        eq('全字段元数据（albumArtist/track/disc/bitrate/sampleRate/format/fileSize 等）', probe.track, {
+            fileId: 'probe-1', filePath: probeTrack.filePath, fileName: 'Probe.flac', title: 'Probe', artist: 'P', album: 'PA',
+            albumArtist: 'Album Artist', genre: 'Jazz, Fusion', year: 2023, track: 7, disc: 2, duration: 123.4,
+            bitrate: 900000, sampleRate: 48000, format: 'flac', fileSize: 987654, lastModified: 111222, addedAt: 333444, hasCover: true
+        });
+        eq('contentId 解析器（B3 统一 resolver）', (await probeService.resolveTrackReference(probeTrack.contentId)).fileId, 'probe-1');
+        eq('getTrackBase 支持 contentId', (await probeService.getTrackBase({contentId: probeTrack.contentId})).track.fileId, 'probe-1');
+
+        // 仅手动覆盖（未分析曲目）：有效标签取 manual 字段，其余为 null
+        await similarity.overrides.set({filePath: C_PATH, style: 'rock', mood: 'sad'});
+        const manualOnly = await service.getTrackBase({fileId: 'id-c'});
+        eq('未分析但有手动覆盖：analyzed=false / tagSource=manual / tags 含 manual 字段',
+            [manualOnly.analyzed, manualOnly.tagSource, manualOnly.tags],
+            [false, 'manual', {style: 'rock', mood: 'sad', tempo: null, keyIndex: null, keyName: null, keyMode: null, valence: null, arousal: null}]);
+        eq('manual-only 来源', [manualOnly.tagSources.style, manualOnly.tagSources.mood, manualOnly.tagSources.tempo, manualOnly.tagSources.valence],
+            ['manual', 'manual', 'none', 'none']);
+        await similarity.overrides.reset(C_PATH);
+        eq('reset 后 C 恢复无标签', (await service.getTrackBase({fileId: 'id-c'})).tags, null);
+
+        // resolveTrackSummary（供 library_set_favorite 复用）
+        eq('resolveTrackSummary 7 字段摘要', await service.resolveTrackSummary('id-a'),
+            {fileId: 'id-a', contentId: CONTENT_A, filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200});
+        eq('resolveTrackSummary 支持归一化路径',
+            (await service.resolveTrackSummary(A_PATH.replace(/\\/g, '/').toUpperCase())).fileId, 'id-a');
+        eq('resolveTrackSummary 无效引用 → TRACK_NOT_FOUND', (await (async () => {
+            try { await service.resolveTrackSummary('nope'); return 'ok'; } catch (error) { return error.code; }
+        })()), 'TRACK_NOT_FOUND');
+        eq('resolveTrackSummary 空引用 → INVALID_ARGUMENT', (await (async () => {
+            try { await service.resolveTrackSummary('  '); return 'ok'; } catch (error) { return error.code; }
+        })()), 'INVALID_ARGUMENT');
+    });
+
+    await group('P1 收藏与最近播放列表（主进程侧聚合）', async () => {
+        const favPaths = [A_PATH, X_PATH, 'C:\\Not\\InLib.mp3', A_PATH.replace(/\\/g, '/').toUpperCase(), '', 123];
+        const fav = await service.getFavorites({}, favPaths);
+        eq('favorites 返回结构', Object.keys(fav).sort(), ['items', 'limit', 'total']);
+        eq('favorites 去重/过滤 + total/limit', [fav.total, fav.limit, fav.items.length], [3, 20, 3]);
+        eq('favorites 曲库内条目补全 TrackSummary + inLibrary', fav.items[0],
+            {fileId: 'id-a', contentId: CONTENT_A, filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200, inLibrary: true});
+        eq('favorites 曲库内 X', [fav.items[1].fileId, fav.items[1].title, fav.items[1].inLibrary], ['id-x', 'Xi', true]);
+        eq('favorites 不在曲库：基础信息 + inLibrary=false', fav.items[2],
+            {fileId: null, contentId: null, filePath: 'C:\\Not\\InLib.mp3', fileName: 'InLib.mp3', title: 'InLib', artist: '', album: '', duration: 0, inLibrary: false});
+        eq('favorites 条目字段一致（9 个）', [Object.keys(fav.items[0]).sort(), Object.keys(fav.items[2]).sort()],
+            [['album', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'inLibrary', 'title'],
+                ['album', 'artist', 'contentId', 'duration', 'fileId', 'fileName', 'filePath', 'inLibrary', 'title']]);
+        const favLimited = await service.getFavorites({limit: 2}, favPaths);
+        eq('favorites limit 截断 items 但 total 为全量', [favLimited.total, favLimited.limit, favLimited.items.length], [3, 2, 2]);
+        eq('favorites limit 0/101 → INVALID_ARGUMENT', [(await (async () => {
+            try { await service.getFavorites({limit: 0}, []); return 'ok'; } catch (error) { return error.code; }
+        })()), (await (async () => {
+            try { await service.getFavorites({limit: 101}, []); return 'ok'; } catch (error) { return error.code; }
+        })())], ['INVALID_ARGUMENT', 'INVALID_ARGUMENT']);
+        eq('favorites 空/非数组 → 空结果', [await service.getFavorites({}, []), await service.getFavorites({}, null)],
+            [{total: 0, limit: 20, items: []}, {total: 0, limit: 20, items: []}]);
+
+        const rawRecent = [
+            {filePath: A_PATH, fileId: 'stale', title: 'Old A', artist: 'Old Artist', album: 'Old Alb', duration: 1, playTime: 1700000000000},
+            {filePath: 'C:\\Not\\InLib.mp3', fileName: 'InLib.mp3', title: 'Outside', artist: 'Outsider', album: 'OutAlb', duration: 42.5, playTime: 1600000000000},
+            {filePath: D_PATH, playTime: 'not-a-number'},
+            {filePath: ''}, null, 42, {filePath: '   '}
+        ];
+        const recent = await service.getRecent({}, rawRecent);
+        eq('recent 返回结构', Object.keys(recent).sort(), ['items', 'limit', 'total']);
+        eq('recent 过滤非法条目 + total/limit', [recent.total, recent.limit, recent.items.length], [3, 20, 3]);
+        eq('recent 曲库条目以曲库元数据为准 + playTime + inLibrary', recent.items[0],
+            {fileId: 'id-a', contentId: CONTENT_A, filePath: A_PATH, fileName: 'A.mp3', title: 'Alpha', artist: 'Art A', album: 'Alb1', duration: 200, playTime: 1700000000000, inLibrary: true});
+        eq('recent 非曲库条目保留历史基础信息', recent.items[1],
+            {fileId: null, contentId: null, filePath: 'C:\\Not\\InLib.mp3', fileName: 'InLib.mp3', title: 'Outside', artist: 'Outsider', album: 'OutAlb', duration: 42.5, playTime: 1600000000000, inLibrary: false});
+        eq('recent playTime 非数字 → null', [recent.items[2].fileId, recent.items[2].inLibrary, recent.items[2].playTime], ['id-d', true, null]);
+        const recentLimited = await service.getRecent({limit: 1}, rawRecent);
+        eq('recent limit 截断 items 但 total 为全量', [recentLimited.total, recentLimited.limit, recentLimited.items.length], [3, 1, 1]);
+        eq('recent limit 101 → INVALID_ARGUMENT', (await (async () => {
+            try { await service.getRecent({limit: 101}, []); return 'ok'; } catch (error) { return error.code; }
+        })()), 'INVALID_ARGUMENT');
+        eq('recent 空/非数组 → 空结果', [await service.getRecent({}, []), await service.getRecent({}, null)],
+            [{total: 0, limit: 20, items: []}, {total: 0, limit: 20, items: []}]);
+    });
+
+    await group('P1 单曲封面/歌词载荷归一化与截断（libraryTrackAssets）', async () => {
+        eq('MAX_TRACK_LYRICS_CHARS=4000', MAX_TRACK_LYRICS_CHARS, 4000);
+        eq('非对象 → 双 null', normalizeTrackAssets(null), {cover: null, lyrics: null});
+        eq('空对象 → 双 null', normalizeTrackAssets({}), {cover: null, lyrics: null});
+
+        eq('内嵌封面：映射 embedded、丢弃 blob URL',
+            normalizeTrackCover({source: 'embedded-cover', type: 'embedded', url: 'blob:https://x/1', format: 'jpeg', mimeType: 'image/jpeg', size: 1234}),
+            {source: 'embedded', type: 'embedded', filePath: null, url: null, format: 'jpeg', mimeType: 'image/jpeg', size: 1234});
+        eq('手动封面：保留 file:// URL 与路径',
+            normalizeTrackCover({source: 'manual', type: 'local-file', filePath: 'C:\\covers\\a.png', url: 'file:///C:/covers/a.png', format: 'png'}),
+            {source: 'manual', type: 'local-file', filePath: 'C:\\covers\\a.png', url: 'file:///C:/covers/a.png', format: 'png', mimeType: null, size: null});
+        eq('网络封面：api→network、保留 https URL、size 取整',
+            normalizeTrackCover({source: 'api', type: 'url', imageUrl: 'https://img.example/a.jpg', size: 10.9}),
+            {source: 'network', type: 'url', filePath: null, url: 'https://img.example/a.jpg', format: null, mimeType: null, size: 10});
+        eq('data:/javascript: URL 丢弃', [
+            normalizeTrackCover({source: 'local-cache', imageUrl: 'data:image/png;base64,AAA'}).url,
+            normalizeTrackCover({source: 'local-cache', imageUrl: 'javascript:alert(1)'}).url
+        ], [null, null]);
+        eq('超长 URL 丢弃', normalizeTrackCover({source: 'network', url: 'https://x/' + 'a'.repeat(2100)}).url, null);
+        eq('无来源/未知类型 → null', [
+            normalizeTrackCover({url: 'https://x/a.jpg'}),
+            normalizeTrackCover('bad'),
+            normalizeTrackCover({source: 'unknown', type: 'weird'})
+        ], [null, null, null]);
+
+        const longLrc = '[00:01.00]' + 'a'.repeat(4100);
+        const truncated = normalizeTrackLyrics({source: 'embedded', format: 'lrc', content: longLrc});
+        eq('歌词截断：content 4000 / totalLength 原长 / truncated', [
+            truncated.content.length, truncated.totalLength, truncated.truncated, truncated.source, truncated.format
+        ], [4000, longLrc.length, true, 'embedded', 'lrc']);
+        eq('短歌词不截断', normalizeTrackLyrics({source: 'local', content: 'line one\nline two'}),
+            {source: 'local', format: 'plain', content: 'line one\nline two', totalLength: 17, truncated: false});
+        const exactLimit = 'b'.repeat(4000);
+        eq('已截断载荷保留原 totalLength', normalizeTrackLyrics({
+            source: 'local', format: 'ttml', content: exactLimit, totalLength: 9000, truncated: true
+        }), {source: 'local', format: 'ttml', content: exactLimit, totalLength: 9000, truncated: true});
+        eq('TTML 特征自动识别',
+            normalizeTrackLyrics({source: 'network-ttml', content: '<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p>hi</p></div></body></tt>'}).format,
+            'ttml');
+        eq('LRC 特征自动识别', normalizeTrackLyrics({source: 'local', content: '[00:12.34]hello'}).format, 'lrc');
+        eq('显式 format 优先', normalizeTrackLyrics({source: 'local', format: 'ttml', content: 'plain text'}).format, 'ttml');
+        eq('lrc 字段兜底为 content', normalizeTrackLyrics({source: 'embedded', lrc: '[00:01.00]x'}).content, '[00:01.00]x');
+        eq('空/空白歌词 → null', [
+            normalizeTrackLyrics({content: ''}),
+            normalizeTrackLyrics({content: '   \n '}),
+            normalizeTrackLyrics({}),
+            normalizeTrackLyrics(null)
+        ], [null, null, null, null]);
+        eq('source 缺失回落 unknown', normalizeTrackLyrics({content: 'hello'}).source, 'unknown');
+        eq('整套归一化', normalizeTrackAssets({cover: {source: 'manual', filePath: 'C:\\c.jpg'}, lyrics: {source: 'local', content: 'x'}}), {
+            cover: {source: 'manual', type: null, filePath: 'C:\\c.jpg', url: null, format: null, mimeType: null, size: null},
+            lyrics: {source: 'local', format: 'plain', content: 'x', totalLength: 1, truncated: false}
+        });
     });
 
     await group('getStats', async () => {

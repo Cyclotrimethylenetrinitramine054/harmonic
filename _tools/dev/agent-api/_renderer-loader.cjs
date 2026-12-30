@@ -63,6 +63,12 @@ function install() {
         let candidate = request;
         if (request.startsWith('@api/')) {
             candidate = path.join(RENDERER_SRC, 'api', request.slice('@api/'.length));
+        } else if (request.startsWith('@utils/')) {
+            candidate = path.join(RENDERER_SRC, 'utils', request.slice('@utils/'.length));
+        } else if (request.startsWith('@ui/')) {
+            candidate = path.join(RENDERER_SRC, 'ui', request.slice('@ui/'.length));
+        } else if (request.startsWith('@extensions/')) {
+            candidate = path.join(RENDERER_SRC, 'extensions', request.slice('@extensions/'.length));
         } else if (request.startsWith('@/')) {
             candidate = path.join(RENDERER_SRC, request.slice('@/'.length));
         } else if (!request.startsWith('.') && !path.isAbsolute(request)) {

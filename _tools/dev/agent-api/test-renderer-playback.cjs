@@ -240,6 +240,20 @@ setStub('@/features/radio/radioExploreStore', {
         env.radioExplore = value;
     }
 });
+// P1 B1/B2：收藏/最近播放服务依赖 @/shared/cache（真实实现依赖 localStorage 与 @utils/md5）；
+// 单测用内存存储替代，仅覆盖 AgentCommandService 的桥命令分发与数据结构。
+const rendererLocalCache = new Map();
+setStub('@/shared/cache', {
+    cacheManager: {
+        getLocalCache: (key) => (rendererLocalCache.has(key) ? JSON.parse(JSON.stringify(rendererLocalCache.get(key))) : null),
+        setLocalCache: (key, data) => {
+            rendererLocalCache.set(key, JSON.parse(JSON.stringify(data)));
+        },
+        removeLocalCache: (key) => {
+            rendererLocalCache.delete(key);
+        }
+    }
+});
 
 // 假 preload 桥：把渲染端响应回给测试
 let bridgeHandler = null;
