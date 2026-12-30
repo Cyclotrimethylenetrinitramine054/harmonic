@@ -20,8 +20,16 @@ export const AGENT_REST_ROUTES: readonly ToolRoute[] = [
     {method: 'GET', path: '/api/v1/system', tool: 'system_info'},
     {method: 'GET', path: '/api/v1/library/folders', tool: 'library_get_folders'},
     {method: 'GET', path: '/api/v1/library/tracks', tool: 'library_search_tracks'},
+    {method: 'GET', path: '/api/v1/library/tracks/detail', tool: 'library_get_track'},
     {method: 'GET', path: '/api/v1/library/playlists', tool: 'library_list_playlists'},
     {method: 'GET', path: '/api/v1/library/playlists/lookup', tool: 'library_get_playlist'},
+    {method: 'POST', path: '/api/v1/library/playlists/create', tool: 'library_create_playlist'},
+    {method: 'POST', path: '/api/v1/library/playlists/add-tracks', tool: 'library_add_to_playlist'},
+    {method: 'POST', path: '/api/v1/library/playlists/remove-tracks', tool: 'library_remove_from_playlist'},
+    {method: 'POST', path: '/api/v1/library/playlists/rename', tool: 'library_rename_playlist'},
+    {method: 'GET', path: '/api/v1/library/favorites', tool: 'library_get_favorites'},
+    {method: 'POST', path: '/api/v1/library/favorites/set', tool: 'library_set_favorite'},
+    {method: 'GET', path: '/api/v1/library/recent', tool: 'library_get_recent'},
     {method: 'POST', path: '/api/v1/library/tracks', tool: 'library_add_tracks'},
     {method: 'POST', path: '/api/v1/library/folders', tool: 'library_add_folder'},
     {method: 'GET', path: '/api/v1/analysis/status', tool: 'analysis_status'},
@@ -125,6 +133,7 @@ export function httpStatusForToolError(code: string): number {
         case 'NOT_FOUND':
             return 404;
         case 'PLAYLIST_AMBIGUOUS':
+        case 'PLAYLIST_NAME_CONFLICT':
         case 'QUEUE_EMPTY':
         case 'BUSY':
             return 409;

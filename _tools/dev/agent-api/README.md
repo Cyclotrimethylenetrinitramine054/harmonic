@@ -3,9 +3,9 @@
 仓库内可复现的 Agent API 测试，无需启动 HARMONIC GUI、不读写真实 `userData` / 曲库。
 只被 `.gitignore` 的 `_tools/dev/*` 白名单保留，不进安装包。
 
-当前契约（docs/35 P0 第一批，2026-12-30）：**24 个工具**（原 19 + 5 个播放队列/操作查询工具）、
-**双令牌 scope**（control 21 个工具 / admin 24 个工具）、设置记录 **v2**、`clientRequestId` 幂等、
-`AgentAuditLogger` 审计（脱敏/轮转）、REST 24 条路由（含 5 条新路由）。
+当前契约（docs/35 P0 + P1 曲库写与记忆，2026-12-30）：**32 个工具**（P0 的 24 个 + 歌单写/收藏/最近/单曲详情 8 个）、
+**双令牌 scope**（control 29 个工具 / admin 32 个工具）、设置记录 **v2**、`clientRequestId` 幂等、
+`AgentAuditLogger` 审计（脱敏/轮转）、REST 32 条路由（含 P0 5 条 + P1 8 条新路由）。
 
 ## 一键运行
 
@@ -28,14 +28,14 @@
 | 脚本 | 运行命令（需先编译） | 覆盖范围 | 最近结果 |
 |---|---|---|---|
 | `test-settings-store.cjs` | `node22 _tools/dev/agent-api/test-settings-store.cjs` | `AgentSettingsStore` / `AgentDiscovery` / `AgentAuth`：v2 默认两枚不同令牌（base64url 43 字符）、持久化、端口校验、`rotateToken(scope)` 仅轮换目标令牌、非法 scope 抛 TypeError、v1→v2 迁移（旧 token 保留为 admin）、损坏/非法字段 `.bak` 回退、发现文件不含 token、双令牌 scope 判定、旧单令牌兼容 admin、`setTokens`/`setToken`、401/403、Host/Origin。隔离目录 `temp/agent-api-p0-wd/tmp-settings/` | 12/12 |
-| `test-tool-registry-p0.cjs` | `node22 _tools/dev/agent-api/test-tool-registry-p0.cjs` | **P0 核心契约（吸收 lead 83 断言 + W-B auth-scope + 边界）**：24 工具/`list(scope)` 21/24/admin-only、`requiredScope` 内部字段与 schema（`clientRequestId` 仅写工具）；幂等同键同参重放/并发只执行一次、同键异参 `IDEMPOTENCY_KEY_CONFLICT`、非法键、只读不缓存、跨 scope 隔离、错误重放、TTL 24h；observer/beforeCall 钩子（只读跳过/异常隔离/审计 before+after 摘要）；`AgentAuditLogger` 脱敏（令牌键/路径 basename/截断/数组/深度）、`readRecent` 默认 20/夹 1..100/新在前/跳过损坏行、2MiB×3 轮转（小阈值测试 `.1/.2`、`maxBackups`）；设置 v2 迁移/轮换/损坏回退；`AgentAuth` 双令牌+旧单令牌兼容 | 245 断言 |
-| `test-protocol.cjs` | `node22 _tools/dev/agent-api/test-protocol.cjs` | `AgentApiServer` / `McpHandler` / `RestRouter`（假 executor，24 个假工具）：端口冲突回退、close 断开在途连接；401/403/Origin/Host；`initialize` 版本协商 + session；admin `tools/list` 24 / control 21、MCP 响应仅 `{name,description,inputSchema,annotations}`（无 `requiredScope`）、会话不绑定 scope（admin 会话 + control 令牌 → 21）；control 调 admin-only → HTTP 200 + `isError:true` + `FORBIDDEN details{requiredScope,scope}` 且 handler 不执行；admin 全可用；旧单令牌 = admin、`tokens` 优先；`setTokens` 实时轮换；REST 24 条路由（含 5 条新路由、查询类型转换、方法/必填/405/404）、control→admin-only 403、`clientRequestId` 幂等/冲突、1 MiB/415/400/413、TTL 滑动过期、通知 202、DELETE 204 | 16/16 |
-| `test-controller.cjs` | `node22 _tools/dev/agent-api/test-controller.cjs` | `AgentApiController`（stub Electron + 真实控制器/ToolRegistry/AgentBridge/AgentAuditLogger）：4 个 IPC、24 工具注册、EADDRINUSE 回退、v2 视图（`controlToken/adminToken/auditFile`，无旧 `token`）、发现文件、HTTP 21/24 与 403、system_info/坏令牌 401、`playlist_play` 入参校验；`queueMode replace/append/insertNext`、`operationId`、`persistExplore`、`missingTrackIds`、TIMEOUT 错误合并 operationId；幂等重放不重复调用桥、冲突不转发；`playback_play_track/insert_next/jump_to/remove_from_queue/get_operation` 桥命令与参数；`playback_get_state` 透传；beforeCall `upcomingLimit:0` 摘要/`getStats` 总数/失败不阻塞；审计 before/result/FORBIDDEN/无令牌；`getAudit` 默认/夹取/新在前；`rotateToken(scope)` 即时失效并持久化；updateSettings 非法端口/停用/启用/改端口；stop/unregister 清理 | 22/22 |
-| `test-library.cjs` | `node22 _tools/dev/agent-api/test-library.cjs` | `AgentLibraryService` 隔离测试：合成 fixture（`temp/agent-api-p0-wd/library-fixtures/`，每次重建）+ 真实 `SimilarityService`/标签覆盖、fake manager/controller：搜索/过滤/排序/分页、歌单、播放入参解析、add_tracks/add_folder/analysis、`getStats`、10k 曲库基准（<200ms 断言） | 261 断言 |
-| `test-mcp-client.mjs` | `node22 _tools/dev/agent-api/test-mcp-client.mjs` | **真实标准 MCP 客户端**：renderer 自带 `@modelcontextprotocol/sdk` v1.32.2 的 `Client` + `StreamableHTTPClientTransport`（`requestInit.headers.Authorization`）；进程内临时 `AgentApiServer`（`127.0.0.1:0` + 随机双令牌 + 假工具）：admin `initialize`/session → `tools/list` 24（4 字段、无 requiredScope、写工具含 `clientRequestId`）→ `tools/call`（`system_info`、`playlist_play`、`playback_play_track` 等成功、业务错误、错参 isError）；control 独立连接 → `tools/list` 21 → admin-only 3 工具 `isError+FORBIDDEN` → 控制工具成功；错误令牌 401；两组 `terminateSession`/DELETE → 旧 session 404/-32001 | 9/9 |
-| `test-dsh-client.mjs`（可选） | `ELECTRON_RUN_AS_NODE=1 "E:/DSH_D/DeepSeek Harness.exe" _tools/dev/agent-api/test-dsh-client.mjs` | **DSH 实际使用的客户端** `@modelcontextprotocol/client` v2.2.0（ASAR 内）：admin 与 control 各自 `versionNegotiation:{mode:"auto"}` 先发 `server/discover`（`MCP-Protocol-Version: 2026-07-28`）→ 本服务 400 → 自动回退 legacy（`initialize` 2025-11-25）；admin `tools/list` 24 + `tools/call`（成功/新工具/错参/业务错误）；control `tools/list` 21 + admin-only FORBIDDEN + 控制工具；两组 DELETE；记录请求序列断言每个请求都带正确 admin/control Bearer 头 | 5/5 |
+| `test-tool-registry-p0.cjs` | `node22 _tools/dev/agent-api/test-tool-registry-p0.cjs` | **P0+P1 核心契约**：32 工具/`list(scope)` 29/32/admin-only、`requiredScope` 内部字段与 schema（`clientRequestId` 仅写工具；P1 新工具全部 control）、幂等/TTL/审计/设置 v2/双令牌鉴权 | 270 断言 |
+| `test-protocol.cjs` | `node22 _tools/dev/agent-api/test-protocol.cjs` | `AgentApiServer` / `McpHandler` / `RestRouter`（假 executor，32 个假工具）：32 工具与 32 条 REST 路由（含 P0 5 条 + P1 8 条新路由）、admin 32 / control 29 可见性、权限拒绝、幂等、鉴权/边界/会话 TTL | 16/16 |
+| `test-controller.cjs` | `node22 _tools/dev/agent-api/test-controller.cjs` | `AgentApiController`（stub Electron + 真实控制器/ToolRegistry/AgentBridge/AgentAuditLogger）：4 个 IPC、32 工具注册、`EADDRINUSE` 回退、v2 视图、live HTTP 29/32、播放/队列/歌单/收藏/最近/单曲详情桥命令（stub executor 回包含封面/歌词与截断）、幂等、beforeCall、审计、令牌轮换、updateSettings、stop/unregister | 25/25 |
+| `test-library.cjs` | `node22 _tools/dev/agent-api/test-library.cjs` | `AgentLibraryService` 隔离测试：搜索/过滤/排序/分页、歌单读 + P1 歌单写（create/add/remove/rename、重名/重复/无效引用、保存与 `library:updated` 广播、FIFO）、P1 单曲详情（元数据/标签来源 manual/analyzed/none/TRACK_NOT_FOUND）、P1 收藏/最近聚合、P1 封面/歌词载荷归一化与 4000 字符截断、add_tracks/add_folder/analysis、`getStats`、10k 基准 | 390 断言 |
+| `test-mcp-client.mjs` | `node22 _tools/dev/agent-api/test-mcp-client.mjs` | **真实标准 MCP 客户端** `@modelcontextprotocol/sdk` v1.32.2：admin `tools/list` 32、control `tools/list` 29、admin-only FORBIDDEN、P1 控制类工具调用、错误令牌 401、DELETE session | 9/9 |
+| `test-dsh-client.mjs`（可选） | `ELECTRON_RUN_AS_NODE=1 "E:/DSH_D/DeepSeek Harness.exe" _tools/dev/agent-api/test-dsh-client.mjs` | **DSH 实际使用的客户端** `@modelcontextprotocol/client` v2.2.0（ASAR 内）：`server/discover` 探测 → legacy 回退；admin `tools/list` 32 / control 29、admin-only FORBIDDEN、P1 控制类工具；两组 DELETE | 5/5 |
 
-最近一次 `run-tests.cjs` 汇总：**8 passed / 0 failed / 0 skipped**（编译 + 7 个测试步骤；断言/用例合计 570）。原始输出保存在 `temp/agent-api-p0-wd/run-tests-output.txt`。
+最近一次 `run-tests.cjs` 汇总（P1 后，`AGENT_API_SKIP_DSH=1`）：**7 passed / 0 failed / 1 skipped**（编译 + 6 个必需测试步骤；DSH 客户端可选跳过）。原始输出保存在 `temp/agent-api-p0-wd/run-tests-output.txt`。
 
 ## 依赖与限制
 
@@ -46,7 +46,7 @@
 - **隔离与清理**：所有 fixture、构建产物、临时端口与日志都在 `temp/agent-api-p0-wd/`；测试不写 `%APPDATA%` / `MusicBoxData`。`test-settings-store` 与 `test-tool-registry-p0` 结束会删除自己的临时目录；`test-library` 每次重建 `library-fixtures/`；`test-controller` 保留 `tmp-controller/`（含审计日志）供排查；真实客户端测试在 `finally` 中 `terminateSession` + `client.close()` + `server.close()`，并断言 `server.isRunning === false`、日志不含任一令牌。
 - **性能基准**：`test-library` 的 10k 曲库断言 `< 200ms` 受机器瞬时负载影响；实测约 3–5 ms/查询。
 - **网络环境**：两个 MCP 客户端测试在脚本内临时清除 `HTTP(S)_PROXY/ALL_PROXY` 环境变量，避免本机代理拦截 `127.0.0.1`；`finally` 中恢复。
-- **与真实客户端版本的差异**：`@modelcontextprotocol/sdk@1.32.2` 直接走 legacy；DSH 的 `@modelcontextprotocol/client@2.2.0` 先探测 2026-07-28 再回退。两者均已实测通过（admin 24 / control 21）。
+- **与真实客户端版本的差异**：`@modelcontextprotocol/sdk@1.32.2` 直接走 legacy；DSH 的 `@modelcontextprotocol/client@2.2.0` 先探测 2026-07-28 再回退。两者均已实测通过（admin 32 / control 29）。
 - **已知实现边界（测试锁定，不改源码）**：`playback_insert_next` 的 track/tracks 二选一由 controller 校验（schema 不表达 XOR）；`playback_get_state` 的默认值语义（`upcomingLimit` 默认 3、`queueLimit` 默认 50/上限 500）落在 schema 与渲染端，测试覆盖 schema 范围与主进程透传；`AgentApiController.rotateToken` 同时接受 `'control'|'admin'` 与 `{scope}` 两种 IPC 形态；旧单令牌 `AgentAuth`/`AgentApiServer({token})` 仍按 admin 工作。
 
 ## 相关文件

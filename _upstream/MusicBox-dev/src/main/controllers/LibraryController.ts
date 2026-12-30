@@ -124,6 +124,15 @@ export class LibraryController extends BaseController {
         }
     }
 
+    /**
+     * 广播曲库/歌单变更（既有通道 `library:updated`，载荷为当前全部曲目）。
+     * 供歌单写工具复用：渲染端 Navigation 监听该事件刷新歌单列表，
+     * 歌单详情页也会在可见时重新拉取当前歌单。
+     */
+    notifyLibraryUpdated(): void {
+        this.windowManager.sendToMainWindow('library:updated', this.libraryCacheManager.getAllTracks());
+    }
+
     // ── 歌单 ──────────────────────────────────────────────
 
     @IpcHandle('library:createPlaylist')

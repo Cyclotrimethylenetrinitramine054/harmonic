@@ -16,6 +16,10 @@ import {api} from '@api/api';
 import type {RadioReorderOutcome, RadioReorderWaitResult} from '@api/MusicBoxAPI';
 import {playbackController} from '@/features/playback/PlaybackController';
 import {playbackStoreProvider} from '@/features/playback/service/PlaybackStoreProvider';
+import {favoriteTracksStore} from '@/features/playback/service/FavoriteTracksStore';
+import {recentPlaybackHistoryService} from '@/features/playback/service/RecentPlaybackHistoryService';
+import {coverLookupService} from '@/features/mediaAssets/service/CoverLookupService';
+import {lyricsLookupService} from '@/features/mediaAssets/service/LyricsLookupService';
 import type {PlaybackState} from '@/features/playback/PlaybackStore';
 import {
     findQueueIndexByReference,
@@ -32,6 +36,7 @@ import {
     isAgentPlayMode
 } from './playbackStateMapper';
 import type {AgentPlaybackState} from './playbackStateMapper';
+import type {CoverResult, LyricsResult} from '@api/types';
 
 export type {AgentPlaybackState, AgentTrackSummary, AgentUpcomingMode} from './playbackStateMapper';
 
@@ -47,6 +52,12 @@ const TRACK_STEP_RETRY_DELAY_MS = 300;
 const OPERATION_TTL_MS = 2 * 60 * 60 * 1000;
 /** operation 记录最多保留条数 */
 const OPERATION_MAX = 100;
+/** B2：歌词片段上限（与主进程 libraryTrackAssets.MAX_TRACK_LYRICS_CHARS 保持一致） */
+const MAX_TRACK_LYRICS_CHARS = 4000;
+/** B2：渲染端封面/歌词查找各自的等待上限（超出则按 null 返回，避免桥请求被网络源拖死） */
+const TRACK_ASSETS_COVER_TIMEOUT_MS = 8000;
+const TRACK_ASSETS_LYRICS_TIMEOUT_MS = 10000;
+const MAX_COVER_URL_LENGTH = 2048;
 
 const WRITE_METHODS = new Set<string>([
     'playback.play',
@@ -61,7 +72,8 @@ const WRITE_METHODS = new Set<string>([
     'playback.playTrack',
     'playback.insertNext',
     'playback.jumpTo',
-    'playback.removeFromQueue'
+    'playback.removeFromQueue',
+    'library.setFavorite'
 ]);
 
 export interface AgentRadioInfo {
@@ -211,6 +223,20 @@ export class AgentCommandService {
                 this.respond({id, ok: true, result});
                 return;
             }
+            if (method === 'library.getFavorites') {
+                this.respond({id, ok: true, result: this.commandGetFavorites()});
+                return;
+            }
+            if (method === 'library.getRecent') {
+                this.respond({id, ok: true, result: this.commandGetRecent()});
+                return;
+            }
+            if (method === 'library.getTrackAssets') {
+                const params = this.asObject(request.params);
+                const result = await this.commandGetTrackAssets(params);
+                this.respond({id, ok: true, result});
+                return;
+            }
             if (!WRITE_METHODS.has(method)) {
                 throw new AgentCommandError('NOT_FOUND', `未知的渲染端命令: ${method || '(empty)'}`);
             }
@@ -268,6 +294,8 @@ export class AgentCommandService {
                 return await this.commandJumpTo(params);
             case 'playback.removeFromQueue':
                 return await this.commandRemoveFromQueue(params);
+            case 'library.setFavorite':
+                return await this.commandSetFavorite(params);
             default:
                 throw new AgentCommandError('NOT_FOUND', `未知的渲染端命令: ${method}`);
         }
@@ -383,6 +411,195 @@ export class AgentCommandService {
             throw new AgentCommandError('NOT_FOUND', 'Operation not found or expired', {operationId});
         }
         return this.cloneOperation(record);
+    }
+
+    // ---------------------------------------------------------------------
+    // B1/B2：收藏、最近播放与单曲封面/歌词（数据源保持在渲染端）
+    // ---------------------------------------------------------------------
+
+    private commandGetFavorites(): {paths: string[]} {
+        return {paths: favoriteTracksStore.getPaths()};
+    }
+
+    private commandGetRecent(): {items: Array<Record<string, unknown>>} {
+        const rawHistory = recentPlaybackHistoryService.loadHistory();
+        const items: Array<Record<string, unknown>> = [];
+        for (const entry of Array.isArray(rawHistory) ? rawHistory : []) {
+            const raw = entry as unknown as Record<string, unknown>;
+            const filePath = typeof raw.filePath === 'string' ? raw.filePath : '';
+            if (!filePath.trim()) continue;
+            items.push({
+                fileId: typeof raw.fileId === 'string' && raw.fileId ? raw.fileId : null,
+                filePath,
+                fileName: typeof raw.fileName === 'string' && raw.fileName
+                    ? raw.fileName
+                    : this.basenameOf(filePath),
+                title: typeof raw.title === 'string' ? raw.title : '',
+                artist: typeof raw.artist === 'string' ? raw.artist : '',
+                album: typeof raw.album === 'string' ? raw.album : '',
+                duration: typeof raw.duration === 'number' && Number.isFinite(raw.duration) ? raw.duration : 0,
+                playTime: typeof raw.playTime === 'number' && Number.isFinite(raw.playTime) ? raw.playTime : null
+            });
+        }
+        return {items};
+    }
+
+    private async commandSetFavorite(params: Record<string, unknown>): Promise<{favorite: boolean; count: number}> {
+        const filePath = params.filePath;
+        if (typeof filePath !== 'string' || filePath.trim().length === 0) {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'filePath 必须是非空字符串');
+        }
+        if (typeof params.favorite !== 'boolean') {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'favorite 必须是布尔值');
+        }
+        // setFavorite 内部会写入 favoriteTrackPaths 并通知订阅者（Player 刷新红心按钮）
+        return favoriteTracksStore.setFavorite(filePath, params.favorite);
+    }
+
+    private async commandGetTrackAssets(params: Record<string, unknown>): Promise<{
+        cover: Record<string, unknown> | null;
+        lyrics: Record<string, unknown> | null;
+    }> {
+        const rawTrack = params.track;
+        if (!rawTrack || typeof rawTrack !== 'object' || Array.isArray(rawTrack)) {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'track 必须是曲目对象');
+        }
+        const record = rawTrack as Record<string, unknown>;
+        const filePath = typeof record.filePath === 'string' ? record.filePath : '';
+        if (filePath.trim().length === 0) {
+            throw new AgentCommandError('INVALID_ARGUMENT', 'track.filePath 必须是非空字符串');
+        }
+        const title = typeof record.title === 'string' ? record.title : '';
+        const artist = typeof record.artist === 'string' ? record.artist : '';
+        const album = typeof record.album === 'string' ? record.album : '';
+
+        const [cover, lyrics] = await Promise.all([
+            this.lookupCoverAsset(title, artist, album, filePath),
+            this.lookupLyricsAsset(title, artist, album, filePath)
+        ]);
+        return {cover, lyrics};
+    }
+
+    private async lookupCoverAsset(
+        title: string,
+        artist: string,
+        album: string,
+        filePath: string
+    ): Promise<Record<string, unknown> | null> {
+        const result = await this.withTimeout<CoverResult | null>(
+            coverLookupService.getCover(title, artist, album, filePath).catch((error) => {
+                console.warn('⚠️ AgentCommandService: 封面查找失败:', error);
+                return null;
+            }),
+            TRACK_ASSETS_COVER_TIMEOUT_MS,
+            null
+        );
+        return result ? this.mapCoverResult(result) : null;
+    }
+
+    private mapCoverResult(result: CoverResult): Record<string, unknown> | null {
+        const type = typeof result.type === 'string' ? result.type : null;
+        const source = this.resolveCoverSource(result.source, type);
+        if (!source) return null;
+        const rawUrl = typeof result.imageUrl === 'string' ? result.imageUrl.trim() : '';
+        // blob:/data: 等渲染进程临时 URL 对 API 调用方无意义且可能很大，只保留可服务 URL
+        const url = rawUrl && rawUrl.length <= MAX_COVER_URL_LENGTH && /^(?:https?|file):\/\//i.test(rawUrl)
+            ? rawUrl
+            : null;
+        return {
+            source,
+            type,
+            filePath: typeof result.filePath === 'string' && result.filePath ? result.filePath : null,
+            url,
+            format: typeof result.format === 'string' ? result.format : null,
+            mimeType: typeof result.mimeType === 'string' ? result.mimeType : null,
+            size: typeof result.size === 'number' && Number.isFinite(result.size) ? result.size : null
+        };
+    }
+
+    private resolveCoverSource(source: unknown, type: string | null): string | null {
+        const rawSource = typeof source === 'string' ? source.toLowerCase() : '';
+        if (rawSource === 'manual') return 'manual';
+        if (rawSource === 'embedded' || rawSource === 'embedded-cover') return 'embedded';
+        if (rawSource === 'local' || rawSource === 'local-cache') return 'local';
+        if (rawSource === 'network' || rawSource === 'api') return 'network';
+        const rawType = (type || '').toLowerCase();
+        if (rawType === 'embedded') return 'embedded';
+        if (rawType === 'local-file') return 'local';
+        if (rawType === 'blob' || rawType === 'url') return 'network';
+        return null;
+    }
+
+    private async lookupLyricsAsset(
+        title: string,
+        artist: string,
+        album: string,
+        filePath: string
+    ): Promise<Record<string, unknown> | null> {
+        // 与播放器 LyricsContentService.canLoadTrackLyrics 口径一致：缺标题或艺术家不查歌词
+        if (!title.trim() || !artist.trim()) return null;
+        const result = await this.withTimeout<LyricsResult | null>(
+            lyricsLookupService.getLyrics(title, artist, album, filePath).catch((error) => {
+                console.warn('⚠️ AgentCommandService: 歌词查找失败:', error);
+                return null;
+            }),
+            TRACK_ASSETS_LYRICS_TIMEOUT_MS,
+            null
+        );
+        if (!result || result.success === false) return null;
+        const rawContent = typeof result.content === 'string' && result.content
+            ? result.content
+            : (typeof result.lrc === 'string' ? result.lrc : '');
+        if (!rawContent.trim()) return null;
+        const format = this.detectLyricsFormat(result.format, rawContent);
+        const totalLength = rawContent.length;
+        const truncated = totalLength > MAX_TRACK_LYRICS_CHARS;
+        return {
+            source: typeof result.source === 'string' && result.source ? result.source : 'unknown',
+            format,
+            content: truncated ? rawContent.slice(0, MAX_TRACK_LYRICS_CHARS) : rawContent,
+            totalLength,
+            truncated
+        };
+    }
+
+    private detectLyricsFormat(format: unknown, content: string): 'lrc' | 'ttml' | 'plain' {
+        if (format === 'lrc' || format === 'ttml' || format === 'plain') {
+            return format;
+        }
+        if (/<(?:\/)?(?:tt|ttml|body|div|p)(?:\s|>)/i.test(content)) return 'ttml';
+        if (/\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(content)) return 'lrc';
+        return 'plain';
+    }
+
+    private withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+        return new Promise<T>((resolve) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                resolve(fallback);
+            }, Math.max(0, timeoutMs));
+            promise.then(
+                (value) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(value);
+                },
+                () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(fallback);
+                }
+            );
+        });
+    }
+
+    private basenameOf(filePath: string): string {
+        const parts = filePath.split(/[\\/]/);
+        return parts[parts.length - 1] || filePath;
     }
 
     private snapshot(options: {

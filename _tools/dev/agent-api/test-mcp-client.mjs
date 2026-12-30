@@ -3,8 +3,8 @@
  *
  * 进程内启动临时 AgentApiServer（127.0.0.1:0 随机端口、随机双令牌 control/admin、假工具），
  * 用 SDK 的 Client + StreamableHTTPClientTransport 完成：
- *   admin：initialize/session → tools/list(24，不含 requiredScope) → tools/call（成功/业务错误/错参 isError）
- *   control：独立 session → tools/list(21) → admin-only call 返回 isError+FORBIDDEN → 控制类工具成功
+ *   admin：initialize/session → tools/list(32，不含 requiredScope) → tools/call（成功/业务错误/错参 isError）
+ *   control：独立 session → tools/list(29) → admin-only call 返回 isError+FORBIDDEN → 控制类工具成功
  *   → 错误令牌 401 → DELETE/close 清理。
  *
  * 运行：node _tools/dev/agent-api/test-mcp-client.mjs（需先编译主进程）
@@ -129,15 +129,15 @@ try {
         console.log(`      admin sessionId=${adminTransport.sessionId.slice(0, 8)}… protocolVersion=${adminTransport.protocolVersion}`);
     });
 
-    await test('tools/list：admin 拿到 24 个工具，名字/schema 与 ToolRegistry 一致，且不含 requiredScope', async () => {
+    await test('tools/list：admin 拿到 32 个工具，名字/schema 与 ToolRegistry 一致，且不含 requiredScope', async () => {
         const listed = await adminClient.listTools();
         assert.ok(Array.isArray(listed.tools));
-        assert.equal(listed.tools.length, 24);
+        assert.equal(listed.tools.length, 32);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, EXPECTED_TOOL_NAMES);
         assert.deepEqual(names, registry.list().map(tool => tool.name));
-        assert.equal(registry.list().length, 24);
-        assert.equal(registry.list('control').length, 21);
+        assert.equal(registry.list().length, 32);
+        assert.equal(registry.list('control').length, 29);
         assertMcpToolShape(listed.tools);
         // 写工具 schema 带 clientRequestId；读工具不带
         for (const tool of listed.tools) {
@@ -203,7 +203,7 @@ try {
         assert.equal(parseToolResult(unknownTool).error.code, 'NOT_FOUND');
     });
 
-    await test('control 客户端：独立 session tools/list 21；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
+    await test('control 客户端：独立 session tools/list 29；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
         await controlClient.connect(controlTransport);
         controlConnected = true;
         assert.match(controlTransport.sessionId ?? '', /^[A-Za-z0-9_-]{43}$/);
@@ -211,7 +211,7 @@ try {
         assert.ok(['2025-06-18', '2025-11-25'].includes(controlTransport.protocolVersion));
 
         const listed = await controlClient.listTools();
-        assert.equal(listed.tools.length, 21);
+        assert.equal(listed.tools.length, 29);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, CONTROL_TOOL_NAMES);
         for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
@@ -247,9 +247,13 @@ try {
         assert.equal(playPayload.data.queueMode, 'insertNext');
         assert.deepEqual(playPayload.data.echo, {track: 'id-a'});
 
+        const favorites = await controlClient.callTool({name: 'library_get_favorites', arguments: {limit: 5}});
+        assert.equal(favorites.isError, false, '控制令牌可调用 P1 收藏读取');
+        assert.deepEqual(parseToolResult(favorites).data.echo, {limit: 5});
+
         // admin 客户端同会话继续可用
         const adminList = await adminClient.listTools();
-        assert.equal(adminList.tools.length, 24);
+        assert.equal(adminList.tools.length, 32);
         console.log(`      control sessionId=${controlTransport.sessionId.slice(0, 8)}… tools=${names.length}`);
     });
 

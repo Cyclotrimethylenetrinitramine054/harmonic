@@ -15,11 +15,10 @@ import {PlayerVolumeController} from "@ui/widgets/player/PlayerVolumeController"
 import type {PlayMode} from "@api/types/playback";
 import type {Track} from "@api/types/track";
 import type {PlayerElements} from "@ui/widgets/player/PlayerElementRegistry";
-import {cacheManager} from "@/shared/cache";
+import {favoriteTracksStore} from "@/features/playback/service/FavoriteTracksStore";
 
 // 收藏（红心）：此前只解析了 DOM 从未绑定监听器，点击完全没有反应。
 // 用 filePath 作主键——fileId 含 mtime/size，文件重新编码后会变，收藏会"丢"。
-const FAVORITES_CACHE_KEY = 'favoriteTrackPaths';
 const LIKE_ICON = 'assets/icons/heart.svg';
 const LIKE_ICON_ACTIVE = 'assets/icons/heart-solid.svg';
 
@@ -44,6 +43,7 @@ class Player extends Component {
     private progressController!: PlayerProgressController;
     private volumeController!: PlayerVolumeController;
     private desktopLyricsButtonController!: DesktopLyricsButtonController;
+    private favoriteUnsubscribe: (() => void) | null = null;
 
     constructor() {
         super('#player');
@@ -220,6 +220,10 @@ class Player extends Component {
             this.toggleFavoriteForCurrentTrack();
         });
         this.updateLikeButtonState();
+        // Agent 桥命令（library.setFavorite）写入同一收藏缓存后，立即刷新当前曲目的红心状态
+        this.favoriteUnsubscribe = favoriteTracksStore.subscribe(() => {
+            this.refreshFavoriteState();
+        });
 
         this.coverInteractionController.bind();
         this.desktopLyricsButtonController.bind();
@@ -244,15 +248,10 @@ class Player extends Component {
         return String(track.filePath || track.fileId || '');
     }
 
-    private getFavoriteKeys(): string[] {
-        const cached = cacheManager.getLocalCache<string[]>(FAVORITES_CACHE_KEY);
-        return Array.isArray(cached) ? cached : [];
-    }
-
     private updateLikeButtonState(): void {
         const track = playbackUiStateService.getCurrentTrack();
         const key = track ? Player.getFavoriteKey(track) : '';
-        const liked = key ? this.getFavoriteKeys().includes(key) : false;
+        const liked = key ? favoriteTracksStore.isFavorite(key) : false;
 
         const icon = this.likeBtn.querySelector<HTMLImageElement>('.icon');
         if (icon) {
@@ -274,13 +273,14 @@ class Player extends Component {
             return;
         }
 
-        const keys = this.getFavoriteKeys();
-        const nextKeys = keys.includes(key) ? keys.filter((item) => item !== key) : [...keys, key];
-        cacheManager.setLocalCache(FAVORITES_CACHE_KEY, nextKeys);
-
+        const result = favoriteTracksStore.toggle(key);
         this.updateLikeButtonState();
-        // 目前无订阅者；将来收藏页/主进程持久化从这里挂消费方
-        this.emit('favoriteToggled', {track, favorite: nextKeys.includes(key)});
+        this.emit('favoriteToggled', {track, favorite: result.favorite});
+    }
+
+    /** 公开刷新入口：收藏缓存被外部（如 Agent 桥命令）修改后，按当前曲目重算红心按钮状态 */
+    refreshFavoriteState(): void {
+        this.updateLikeButtonState();
     }
 
     updatePlayButton(): void {
@@ -353,6 +353,14 @@ class Player extends Component {
     }
 
     destroy(): void {
+        if (this.favoriteUnsubscribe) {
+            try {
+                this.favoriteUnsubscribe();
+            } catch {
+                // 忽略取消订阅异常
+            }
+            this.favoriteUnsubscribe = null;
+        }
         this.miniModeController.destroy();
         this.playbackControls.destroy();
         this.coverInteractionController.destroy();

@@ -2,8 +2,8 @@
 
 /**
  * AgentApiController 组装/生命周期测试（P0 合并版；stub electron + 真实 AgentBridge / ToolRegistry / AgentAuditLogger）。
- * 覆盖：24 工具注册、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
- * playlist_play queueMode/operationId/TIMEOUT、新工具 IPC/桥命令、幂等、beforeCall 摘要、审计写入/读取、
+ * 覆盖：32 工具注册、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
+ * playlist_play queueMode/operationId/TIMEOUT、新工具 IPC/桥命令（含 P1 收藏/最近/单曲详情）、幂等、beforeCall 摘要、审计写入/读取、
  * 双令牌分别轮换、updateSettings 停用/启用/改端口、stop/unregister。
  * 依赖：先由 run-tests.cjs 编译主进程到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-controller.cjs
@@ -177,6 +177,13 @@ async function mcpToolNames(port, token) {
     const capturedRequests = [];
     const defaultState = makeState();
     let stateOverride = null;
+    const libraryBridgeState = {
+        favoritePaths: [],
+        recentItems: [],
+        trackAssets: {cover: null, lyrics: null},
+        errors: {},
+        favoriteResponseOverride: null
+    };
     const fakeWebContents = Object.assign(new EventEmitter(), {
         isDestroyed: () => false,
         isLoading: () => false,
@@ -242,6 +249,36 @@ async function mcpToolNames(port, token) {
                 respond({state: makeState(), echo: params});
                 return;
             }
+            if (libraryBridgeState.errors[method]) {
+                respond({__error: libraryBridgeState.errors[method]});
+                return;
+            }
+            if (method === 'library.getFavorites') {
+                respond({paths: [...libraryBridgeState.favoritePaths]});
+                return;
+            }
+            if (method === 'library.getRecent') {
+                respond({items: libraryBridgeState.recentItems.map(item => ({...item}))});
+                return;
+            }
+            if (method === 'library.setFavorite') {
+                if (libraryBridgeState.favoriteResponseOverride) {
+                    respond(libraryBridgeState.favoriteResponseOverride);
+                    return;
+                }
+                const filePath = params.filePath;
+                const favorite = params.favorite === true;
+                const next = favorite
+                    ? Array.from(new Set([...libraryBridgeState.favoritePaths, filePath]))
+                    : libraryBridgeState.favoritePaths.filter(item => item !== filePath);
+                libraryBridgeState.favoritePaths = next;
+                respond({favorite: next.includes(filePath), count: next.length});
+                return;
+            }
+            if (method === 'library.getTrackAssets') {
+                respond(libraryBridgeState.trackAssets);
+                return;
+            }
             respond({state: makeState(), echo: params});
         }
     });
@@ -284,6 +321,99 @@ async function mcpToolNames(port, token) {
             missingTrackIds: []
         };
     };
+    const serviceCalls = [];
+    libraryService.getFavorites = async (args, paths) => {
+        serviceCalls.push({method: 'getFavorites', args: {...args}, paths: [...paths]});
+        return {
+            total: paths.length,
+            limit: args.limit ?? 20,
+            items: paths.map(filePath => ({
+                fileId: null,
+                filePath,
+                fileName: 'x.mp3',
+                title: 'x',
+                artist: '',
+                album: '',
+                duration: 0,
+                inLibrary: false
+            }))
+        };
+    };
+    libraryService.getRecent = async (args, items) => {
+        serviceCalls.push({method: 'getRecent', args: {...args}, items: items.map(item => ({...item}))});
+        return {
+            total: items.length,
+            limit: args.limit ?? 20,
+            items: items.map(item => ({
+                fileId: item.fileId ?? null,
+                filePath: item.filePath,
+                fileName: 'a.mp3',
+                title: item.title ?? '',
+                artist: '',
+                album: '',
+                duration: 0,
+                playTime: item.playTime ?? null,
+                inLibrary: false
+            }))
+        };
+    };
+    libraryService.resolveTrackSummary = async (ref) => {
+        serviceCalls.push({method: 'resolveTrackSummary', ref});
+        if (ref === 'missing') {
+            throw new ToolError('TRACK_NOT_FOUND', 'track not found', {unresolved: [ref]});
+        }
+        return {
+            fileId: 'id-a',
+            filePath: 'C:\\Music\\a.mp3',
+            fileName: 'a.mp3',
+            title: 'A',
+            artist: 'Artist',
+            album: 'Album',
+            duration: 100
+        };
+    };
+    libraryService.getTrackBase = async (args) => {
+        serviceCalls.push({method: 'getTrackBase', args: {...args}});
+        const hasFileId = typeof args.fileId === 'string' && args.fileId.trim().length > 0;
+        const hasFilePath = typeof args.filePath === 'string' && args.filePath.trim().length > 0;
+        if (!hasFileId && !hasFilePath) {
+            throw new ToolError('INVALID_ARGUMENT', '必须提供 fileId 或 filePath 之一', {fields: ['fileId', 'filePath']});
+        }
+        const fileId = hasFileId ? args.fileId : 'id-from-path';
+        if (fileId === 'missing') {
+            throw new ToolError('TRACK_NOT_FOUND', 'track not found', {unresolved: [fileId]});
+        }
+        return {
+            track: {
+                fileId,
+                filePath: args.filePath ?? 'C:\\Music\\a.mp3',
+                fileName: 'a.mp3',
+                title: 'A',
+                artist: 'Artist',
+                album: 'Album',
+                albumArtist: '',
+                genre: 'Pop',
+                year: 2024,
+                track: 1,
+                disc: 1,
+                duration: 100,
+                bitrate: 320000,
+                sampleRate: 44100,
+                format: 'mp3',
+                fileSize: 1234,
+                lastModified: 111,
+                addedAt: 222,
+                hasCover: false
+            },
+            analyzed: true,
+            tags: {style: 'pop', mood: 'happy', tempo: 120, keyIndex: 0, keyName: 'C', keyMode: 'major', valence: 0.5, arousal: 0.2},
+            tagSource: 'analyzed',
+            tagSources: {
+                style: 'analyzed', mood: 'analyzed', tempo: 'analyzed', keyIndex: 'analyzed',
+                keyName: 'analyzed', keyMode: 'analyzed', valence: 'analyzed', arousal: 'analyzed'
+            }
+        };
+    };
     const registry = controller.registry;
     const auditFile = controller.auditLogger.filePath;
 
@@ -313,13 +443,13 @@ async function mcpToolNames(port, token) {
     let rotatedAdminToken = null;
 
     try {
-        await test('controller: register() exposes 4 IPC handlers and registers all 24 tools', () => {
+        await test('controller: register() exposes 4 IPC handlers and registers all 32 tools', () => {
             for (const channel of ['agentApi:getSettings', 'agentApi:updateSettings', 'agentApi:rotateToken', 'agentApi:getAudit']) {
                 assert.ok(ipcHandlers.has(channel), channel);
             }
             assert.ok(fakeApp.listenerCount('browser-window-created') >= 1, 'bridge window hook registered');
-            assert.strictEqual(registry.list().length, 24);
-            assert.strictEqual(registry.list('control').length, 21);
+            assert.strictEqual(registry.list().length, 32);
+            assert.strictEqual(registry.list('control').length, 29);
             for (const definition of TOOL_DEFINITIONS) {
                 assert.ok(registry.has(definition.name), `tool ${definition.name} must be registered`);
             }
@@ -354,12 +484,12 @@ async function mcpToolNames(port, token) {
             assert.ok(!/token/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain token');
         });
 
-        await test('controller: live HTTP scope — control sees 21 tools, admin 24; control admin-only REST is 403', async () => {
+        await test('controller: live HTTP scope — control sees 29 tools, admin 32; control admin-only REST is 403', async () => {
             const controlTools = await mcpToolNames(actualPort, CONTROL);
-            assert.strictEqual(controlTools.length, 21);
+            assert.strictEqual(controlTools.length, 29);
             for (const adminTool of ADMIN_ONLY) assert.ok(!controlTools.includes(adminTool));
             const adminTools = await mcpToolNames(actualPort, ADMIN);
-            assert.strictEqual(adminTools.length, 24);
+            assert.strictEqual(adminTools.length, 32);
 
             const denied = await request(actualPort, 'POST', '/api/v1/analysis/run', {token: CONTROL, body: {}});
             assert.strictEqual(denied.status, 403, denied.text);
@@ -388,6 +518,23 @@ async function mcpToolNames(port, token) {
             });
             assert.strictEqual(bothKeys.status, 400);
             assert.strictEqual(bothKeys.json.error.code, 'INVALID_ARGUMENT');
+
+            // P1：控制令牌可直接用歌单写/收藏/最近/单曲详情（全部 control；经桥命令）
+            const favoritesHttp = await request(actualPort, 'GET', '/api/v1/library/favorites?limit=3', {token: CONTROL});
+            assert.strictEqual(favoritesHttp.status, 200, favoritesHttp.text);
+            assert.strictEqual(favoritesHttp.json.data.limit, 3);
+            const recentHttp = await request(actualPort, 'GET', '/api/v1/library/recent', {token: CONTROL});
+            assert.strictEqual(recentHttp.status, 200, recentHttp.text);
+            const favSetHttp = await request(actualPort, 'POST', '/api/v1/library/favorites/set', {
+                token: CONTROL, body: {track: 'id-a', favorite: true}
+            });
+            assert.strictEqual(favSetHttp.status, 200, favSetHttp.text);
+            assert.strictEqual(favSetHttp.json.data.favorite, true);
+            const detailHttp = await request(actualPort, 'GET', '/api/v1/library/tracks/detail?fileId=id-a', {token: CONTROL});
+            assert.strictEqual(detailHttp.status, 200, detailHttp.text);
+            assert.strictEqual(detailHttp.json.data.track.fileId, 'id-a');
+            assert.strictEqual(detailHttp.json.data.cover, null);
+            assert.strictEqual(detailHttp.json.data.lyrics, null);
         });
 
         await test('playlist_play: replace passes params with operationId/queueMode/explore/persistExplore and before state', async () => {
@@ -591,6 +738,154 @@ async function mcpToolNames(port, token) {
             assert.strictEqual(countRequests('playback.getState'), 0, 'read-only tool must not trigger beforeCall');
         });
 
+        await test('P1 favorites/recent: control tools call bridge, pass paths/items to library service, limits validated', async () => {
+            libraryBridgeState.favoritePaths = ['C:\\Music\\a.mp3', 'C:\\Music\\missing.mp3'];
+            libraryBridgeState.recentItems = [{
+                filePath: 'C:\\Music\\a.mp3', fileId: 'id-a', title: 'A', artist: 'Artist', album: 'Album', duration: 100, playTime: 123456
+            }];
+            serviceCalls.length = 0;
+            capturedRequests.length = 0;
+
+            const fav = await callTool('library_get_favorites', {limit: 5});
+            assert.strictEqual(fav.ok, true, JSON.stringify(fav));
+            assert.deepStrictEqual(lastRequest('library.getFavorites').params, {});
+            assert.strictEqual(fav.data.total, 2);
+            assert.strictEqual(fav.data.limit, 5);
+            const favCall = serviceCalls.find(call => call.method === 'getFavorites');
+            assert.deepStrictEqual(favCall.args, {limit: 5});
+            assert.deepStrictEqual(favCall.paths, ['C:\\Music\\a.mp3', 'C:\\Music\\missing.mp3']);
+            for (const bad of [{limit: 0}, {limit: 101}, {limit: 1.5}]) {
+                const invalid = await callTool('library_get_favorites', bad);
+                assert.strictEqual(invalid.ok, false, JSON.stringify(bad));
+                assert.strictEqual(invalid.error.code, 'INVALID_ARGUMENT', JSON.stringify(bad));
+            }
+
+            const recent = await callTool('library_get_recent', {});
+            assert.strictEqual(recent.ok, true, JSON.stringify(recent));
+            assert.deepStrictEqual(lastRequest('library.getRecent').params, {});
+            assert.strictEqual(recent.data.limit, 20);
+            assert.strictEqual(recent.data.items[0].playTime, 123456);
+            const recentCall = serviceCalls.find(call => call.method === 'getRecent');
+            assert.deepStrictEqual(recentCall.args, {});
+            assert.strictEqual(recentCall.items[0].filePath, 'C:\\Music\\a.mp3');
+
+            libraryBridgeState.errors['library.getFavorites'] = {code: 'RENDERER_UNAVAILABLE', message: 'renderer gone'};
+            const failed = await callTool('library_get_favorites', {});
+            assert.strictEqual(failed.ok, false);
+            assert.strictEqual(failed.error.code, 'RENDERER_UNAVAILABLE');
+            delete libraryBridgeState.errors['library.getFavorites'];
+        });
+
+        await test('P1 set_favorite: resolves track, writes renderer favorite state (idempotent), returns {favorite,count,track}', async () => {
+            libraryBridgeState.favoritePaths = [];
+            libraryBridgeState.favoriteResponseOverride = null;
+            capturedRequests.length = 0;
+            serviceCalls.length = 0;
+
+            const added = await callTool('library_set_favorite', {track: 'id-a', favorite: true, clientRequestId: 'fav-1'});
+            assert.strictEqual(added.ok, true, JSON.stringify(added));
+            assert.deepStrictEqual(lastRequest('library.setFavorite').params, {filePath: 'C:\\Music\\a.mp3', favorite: true});
+            assert.strictEqual(added.data.favorite, true);
+            assert.strictEqual(added.data.count, 1);
+            assert.strictEqual(added.data.track.fileId, 'id-a');
+            assert.strictEqual(serviceCalls.find(call => call.method === 'resolveTrackSummary').ref, 'id-a');
+
+            const callsAfter = countRequests('library.setFavorite');
+            const replay = await callTool('library_set_favorite', {track: 'id-a', favorite: true, clientRequestId: 'fav-1'});
+            assert.strictEqual(replay.ok, true);
+            assert.strictEqual(replay.data.count, 1);
+            assert.strictEqual(countRequests('library.setFavorite'), callsAfter, 'idempotent replay must not call bridge again');
+
+            const again = await callTool('library_set_favorite', {track: 'C:\\Music\\a.mp3', favorite: true});
+            assert.strictEqual(again.ok, true, JSON.stringify(again));
+            assert.strictEqual(again.data.favorite, true);
+            assert.strictEqual(again.data.count, 1);
+
+            const conflict = await callTool('library_set_favorite', {track: 'id-a', favorite: false, clientRequestId: 'fav-1'});
+            assert.strictEqual(conflict.ok, false);
+            assert.strictEqual(conflict.error.details.reason, 'IDEMPOTENCY_KEY_CONFLICT');
+
+            const removed = await callTool('library_set_favorite', {track: 'id-a', favorite: false});
+            assert.strictEqual(removed.ok, true, JSON.stringify(removed));
+            assert.strictEqual(removed.data.favorite, false);
+            assert.strictEqual(removed.data.count, 0);
+
+            capturedRequests.length = 0;
+            const missing = await callTool('library_set_favorite', {track: 'missing', favorite: true});
+            assert.strictEqual(missing.ok, false);
+            assert.strictEqual(missing.error.code, 'TRACK_NOT_FOUND');
+            assert.strictEqual(countRequests('library.setFavorite'), 0);
+
+            libraryBridgeState.favoriteResponseOverride = {favorite: 'yes'};
+            const invalid = await callTool('library_set_favorite', {track: 'id-a', favorite: true});
+            assert.strictEqual(invalid.ok, false);
+            assert.strictEqual(invalid.error.code, 'INTERNAL');
+            libraryBridgeState.favoriteResponseOverride = null;
+
+            const bad = await callTool('library_set_favorite', {track: 'id-a'});
+            assert.strictEqual(bad.ok, false);
+            assert.strictEqual(bad.error.code, 'INVALID_ARGUMENT');
+        });
+
+        await test('P1 library_get_track: merges main metadata/tags with renderer cover/lyrics; truncates; missing assets null; errors', async () => {
+            capturedRequests.length = 0;
+            libraryBridgeState.errors = {};
+            libraryBridgeState.trackAssets = {
+                cover: {source: 'embedded-cover', type: 'embedded', url: 'blob:https://example/abc', format: 'jpeg', mimeType: 'image/jpeg', size: 1234},
+                lyrics: {source: 'embedded', format: 'lrc', content: '[00:01.00]' + 'a'.repeat(5000)}
+            };
+            const result = await callTool('library_get_track', {fileId: 'id-a'});
+            assert.strictEqual(result.ok, true, JSON.stringify(result));
+            const req = lastRequest('library.getTrackAssets');
+            assert.deepStrictEqual(req.params, {
+                track: {fileId: 'id-a', filePath: 'C:\\Music\\a.mp3', title: 'A', artist: 'Artist', album: 'Album', duration: 100}
+            });
+            assert.strictEqual(result.data.track.title, 'A');
+            assert.strictEqual(result.data.analyzed, true);
+            assert.strictEqual(result.data.tagSource, 'analyzed');
+            assert.deepStrictEqual(result.data.cover, {
+                source: 'embedded', type: 'embedded', filePath: null, url: null, format: 'jpeg', mimeType: 'image/jpeg', size: 1234
+            });
+            assert.strictEqual(result.data.lyrics.source, 'embedded');
+            assert.strictEqual(result.data.lyrics.format, 'lrc');
+            assert.strictEqual(result.data.lyrics.content.length, 4000);
+            assert.strictEqual(result.data.lyrics.totalLength, 5010);
+            assert.strictEqual(result.data.lyrics.truncated, true);
+
+            libraryBridgeState.trackAssets = {
+                cover: {source: 'manual', type: 'local-file', filePath: 'C:\\covers\\a.png', url: 'file:///C:/covers/a.png', format: 'png'},
+                lyrics: {source: 'local', content: 'line one\nline two'}
+            };
+            const second = await callTool('library_get_track', {filePath: 'C:\\Music\\a.mp3'});
+            assert.strictEqual(second.ok, true, JSON.stringify(second));
+            assert.deepStrictEqual(second.data.cover, {
+                source: 'manual', type: 'local-file', filePath: 'C:\\covers\\a.png', url: 'file:///C:/covers/a.png',
+                format: 'png', mimeType: null, size: null
+            });
+            assert.deepStrictEqual(second.data.lyrics, {
+                source: 'local', format: 'plain', content: 'line one\nline two', totalLength: 17, truncated: false
+            });
+
+            libraryBridgeState.trackAssets = {cover: null, lyrics: null};
+            const empty = await callTool('library_get_track', {fileId: 'id-a'});
+            assert.strictEqual(empty.ok, true, JSON.stringify(empty));
+            assert.strictEqual(empty.data.cover, null);
+            assert.strictEqual(empty.data.lyrics, null);
+
+            const missing = await callTool('library_get_track', {fileId: 'missing'});
+            assert.strictEqual(missing.ok, false);
+            assert.strictEqual(missing.error.code, 'TRACK_NOT_FOUND');
+            const neither = await callTool('library_get_track', {});
+            assert.strictEqual(neither.ok, false);
+            assert.strictEqual(neither.error.code, 'INVALID_ARGUMENT');
+
+            libraryBridgeState.errors['library.getTrackAssets'] = {code: 'TIMEOUT', message: 'assets timeout'};
+            const timedOut = await callTool('library_get_track', {fileId: 'id-a'});
+            assert.strictEqual(timedOut.ok, false);
+            assert.strictEqual(timedOut.error.code, 'TIMEOUT');
+            delete libraryBridgeState.errors['library.getTrackAssets'];
+        });
+
         await test('playback_get_state: passes through args to playback.getState unchanged (no clientRequestId)', async () => {
             const result = await callTool('playback_get_state', {includeQueue: false, upcomingLimit: 5});
             assert.strictEqual(result.ok, true, JSON.stringify(result));
@@ -711,8 +1006,8 @@ async function mcpToolNames(port, token) {
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedAdmin.adminToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
 
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 24);
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 21);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 32);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 29);
 
             const persisted = JSON.parse(fs.readFileSync(path.join(userDataDir, 'agent-api-settings.json'), 'utf8'));
             assert.strictEqual(persisted.version, 2);

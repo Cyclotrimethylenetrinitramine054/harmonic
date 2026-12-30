@@ -2,7 +2,7 @@
 
 /**
  * P0 核心契约测试（吸收 temp/p0-lead/test-core.cjs 的 83 断言 + W-B 的 auth-scope 断言，并补充边界）：
- * - ToolRegistry：24 工具、scope 列表/调用裁决、admin-only 集合、写工具 schema；
+ * - ToolRegistry：32 工具、scope 列表/调用裁决、admin-only 集合、写工具 schema；
  * - 幂等：同 (scope, tool, clientRequestId) 同参数重放/并发只执行一次、冲突、只读不缓存、TTL、错误重放；
  * - observer / beforeCall 钩子与异常隔离；
  * - AgentAuditLogger：脱敏、摘要、readRecent、损坏行、轮转、默认/夹取 limit；
@@ -103,12 +103,12 @@ function bearer(token, port = 39821) {
 (async () => {
     // =====================================================================
     await section('ToolRegistry scope & list', async () => {
-        eq(TOOL_DEFINITIONS.length, 24, 'tool count');
+        eq(TOOL_DEFINITIONS.length, 32, 'tool count');
         const registry = new ToolRegistry();
-        eq(registry.list().length, 24, 'list all 24');
-        eq(registry.list('admin').length, 24, 'admin sees 24');
+        eq(registry.list().length, 32, 'list all 32');
+        eq(registry.list('admin').length, 32, 'admin sees 32');
         const controlTools = registry.list('control');
-        eq(controlTools.length, 21, 'control sees 21');
+        eq(controlTools.length, 29, 'control sees 29');
         for (const adminOnly of ADMIN_ONLY) {
             ok(!controlTools.some(t => t.name === adminOnly), 'control list excludes ' + adminOnly);
         }
@@ -132,6 +132,21 @@ function bearer(token, port = 39821) {
         eq(playSchema.clientRequestId.type, 'string', 'playlist_play clientRequestId');
         eq(defMap.get('playback_play_track').inputSchema.properties.queueMode.enum, ['insertNext', 'replace'], 'play_track queueMode enum');
         eq(defMap.get('library_add_tracks').inputSchema.properties.clientRequestId.maxLength, 128, 'clientRequestId maxLength');
+        // P1 B1/B2：全部新工具为 control；读工具无 clientRequestId，写工具必带
+        for (const name of ['library_get_track', 'library_get_favorites', 'library_get_recent',
+            'library_set_favorite', 'library_create_playlist', 'library_add_to_playlist',
+            'library_remove_from_playlist', 'library_rename_playlist']) {
+            eq(defMap.get(name).requiredScope, 'control', `${name} scope`);
+        }
+        eq(defMap.get('library_get_track').annotations.readOnlyHint, true, 'get_track read-only');
+        eq(defMap.get('library_get_favorites').annotations.readOnlyHint, true, 'get_favorites read-only');
+        eq(defMap.get('library_get_recent').annotations.readOnlyHint, true, 'get_recent read-only');
+        eq(defMap.get('library_set_favorite').annotations.readOnlyHint, false, 'set_favorite write');
+        eq(defMap.get('library_set_favorite').inputSchema.required, ['track', 'favorite'], 'set_favorite required');
+        eq(defMap.get('library_get_favorites').inputSchema.properties.limit.maximum, 100, 'favorites limit max 100');
+        eq(defMap.get('library_get_recent').inputSchema.properties.limit.maximum, 100, 'recent limit max 100');
+        eq(defMap.get('library_create_playlist').inputSchema.required, ['name'], 'create_playlist required');
+        eq(defMap.get('library_rename_playlist').inputSchema.required, ['playlist', 'newName'], 'rename_playlist required');
         for (const def of TOOL_DEFINITIONS) {
             const props = def.inputSchema.properties ?? {};
             if (def.annotations.readOnlyHint === true) {
