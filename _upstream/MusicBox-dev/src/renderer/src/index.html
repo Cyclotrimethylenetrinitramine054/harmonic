@@ -1298,10 +1298,33 @@
                             </div>
                         </div>
 
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">轮换宽限期</label>
+                                <p class="item-description">轮换控制/管理令牌时，旧令牌可在宽限期内继续使用（新旧令牌交替），到期后严格失效；默认立即失效</p>
+                            </div>
+                            <div class="item-control">
+                                <select id="agent-api-rotate-grace" class="settings-select agent-api-grace-select" aria-label="令牌轮换宽限期">
+                                    <option value="0" selected>立即失效（默认）</option>
+                                    <option value="60">1 分钟</option>
+                                    <option value="300">5 分钟</option>
+                                    <option value="900">15 分钟</option>
+                                    <option value="3600">1 小时</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">宽限状态</label>
+                                <p class="item-description" id="agent-api-grace-status">当前没有处于宽限期的旧令牌</p>
+                            </div>
+                        </div>
+
                         <div class="settings-item agent-api-token-item">
                             <div class="item-info">
                                 <label class="item-label">控制令牌</label>
-                                <p class="item-description">供日常 Agent 使用：查询曲库、控制播放等控制操作；不能添加曲目/音乐目录或触发分析。请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>，请勿分享；轮换后旧令牌立即失效</p>
+                                <p class="item-description">供日常 Agent 使用：查询曲库、控制播放等控制操作；不能添加曲目/音乐目录或触发分析。请求头填 <code>Authorization: Bearer &lt;令牌&gt;</code>，请勿分享；轮换后旧令牌默认立即失效，可在「轮换宽限期」保留新旧交替时间</p>
                             </div>
                             <div class="item-control">
                                 <input type="text" id="agent-api-token" class="settings-select agent-api-token-input"
@@ -1314,7 +1337,7 @@
                         <div class="settings-item agent-api-token-item">
                             <div class="item-info">
                                 <label class="item-label">管理令牌</label>
-                                <p class="item-description">权限更高：可添加曲目/音乐目录、触发分析等管理操作，仅在需要管理曲库时交给 Agent 使用；请勿放进日常 Agent 配置，轮换后旧令牌立即失效</p>
+                                <p class="item-description">权限更高：可添加曲目/音乐目录、触发分析等管理操作，仅在需要管理曲库时交给 Agent 使用；请勿放进日常 Agent 配置；轮换后旧令牌默认立即失效，可在「轮换宽限期」保留新旧交替时间</p>
                             </div>
                             <div class="item-control">
                                 <input type="text" id="agent-api-admin-token" class="settings-select agent-api-token-input"
@@ -1342,6 +1365,17 @@
                             </div>
                             <div class="item-control">
                                 <button class="settings-button secondary" id="agent-api-copy-config" type="button">复制配置 JSON</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-item">
+                            <div class="item-info">
+                                <label class="item-label">DSH 配置 YAML</label>
+                                <p class="item-description">复制可直接粘贴到 DSH 配置（如 profiles/&lt;profile&gt;/cordis.patch.yml）的条目：url 使用当前实际端口，默认控制令牌；<code>toolCallTimeoutMs</code> 设为 60000（高于等待类工具 25 秒上限），更长批量任务可自行调大。含令牌，请勿提交到公开配置/仓库</p>
+                            </div>
+                            <div class="item-control agent-api-copy-control">
+                                <button class="settings-button secondary" id="agent-api-copy-dsh" type="button" title="复制使用控制令牌的 DSH 配置 YAML">复制 DSH 配置（控制令牌）</button>
+                                <button class="settings-button secondary" id="agent-api-copy-dsh-admin" type="button" title="复制使用管理令牌的 DSH 配置 YAML（权限更高）">复制 DSH 配置（管理令牌）</button>
                             </div>
                         </div>
 

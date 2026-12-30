@@ -108,6 +108,9 @@ function runStep(label, command, args, options = {}) {
     runStep('test-controller（AgentApiController 生命周期/IPC/端口回退，stub electron）',
         nodeExe, [path.join(__dirname, 'test-controller.cjs')]);
 
+    runStep('test-client-config（E1 DSH YAML / MCP JSON 配置片段 + 实际端口）',
+        nodeExe, [path.join(__dirname, 'test-client-config.cjs')]);
+
     runStep('test-library（AgentLibraryService 隔离 fixture + 10k 基准）',
         nodeExe, [path.join(__dirname, 'test-library.cjs')]);
 

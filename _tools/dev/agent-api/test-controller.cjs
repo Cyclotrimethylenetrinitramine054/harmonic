@@ -256,6 +256,8 @@ async function mcpToolNames(port, token) {
     });
     const fakeWindowManager = {getMainWindow: () => fakeWindow};
 
+    // 可注入时钟：宽限到期用例无需真实等待（初始 2026-12-30T12:00:00Z）
+    let clockNowMs = Date.parse('2026-12-30T12:00:00.000Z');
     const controller = new AgentApiController({
         userDataDir,
         appVersion: APP_VERSION,
@@ -264,7 +266,8 @@ async function mcpToolNames(port, token) {
         similarity: {},
         libraryController: {},
         settingsController: {},
-        analysisController: {}
+        analysisController: {},
+        now: () => new Date(clockNowMs)
     });
     controller.register();
     fakeIpc.emit('agent:ready', {sender: fakeWebContents});
@@ -335,8 +338,12 @@ async function mcpToolNames(port, token) {
             assert.notStrictEqual(view.actualPort, blockedPort);
             assert.strictEqual(view.mcpUrl, `http://127.0.0.1:${view.actualPort}/mcp`);
             assert.strictEqual(view.restBase, `http://127.0.0.1:${view.actualPort}/api/v1`);
+            assert.notStrictEqual(view.actualPort, view.port, 'fallback actual port differs from configured port');
+            assert.ok(view.mcpUrl.includes(`:${view.actualPort}/mcp`), 'mcpUrl uses actual port');
+            assert.ok(!view.mcpUrl.includes(`:${blockedPort}/`), 'mcpUrl must not use blocked configured port');
             assert.strictEqual(view.controlToken, CONTROL);
             assert.strictEqual(view.adminToken, ADMIN);
+            assert.deepStrictEqual(view.tokenGrace, []);
             assert.strictEqual(view.auditFile, auditFile);
             assert.ok(view.auditFile.endsWith('agent-audit.jsonl'));
             assert.strictEqual(Object.prototype.hasOwnProperty.call(view, 'token'), false);
@@ -346,12 +353,20 @@ async function mcpToolNames(port, token) {
             assert.ok(fs.existsSync(discoveryPath));
             const discovery = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
             assert.strictEqual(discovery.port, actualPort);
+            assert.strictEqual(discovery.port, view.actualPort);
             assert.strictEqual(discovery.pid, process.pid);
             assert.strictEqual(discovery.host, '127.0.0.1');
             assert.strictEqual(discovery.mcpUrl, view.mcpUrl);
             assert.strictEqual(discovery.restBase, view.restBase);
+            assert.strictEqual(discovery.mcpUrl, `http://127.0.0.1:${actualPort}/mcp`);
+            assert.strictEqual(discovery.restBase, `http://127.0.0.1:${actualPort}/api/v1`);
             assert.strictEqual(discovery.token, undefined);
             assert.ok(!/token/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain token');
+            assert.ok(!/grace/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain grace');
+            // 按发现文件中的端口/地址请求，确实命中正在监听的服务
+            const viaDiscovery = await request(discovery.port, 'GET', '/api/v1/system', {token: CONTROL});
+            assert.strictEqual(viaDiscovery.status, 200);
+            assert.strictEqual(viaDiscovery.json.data.port, discovery.port);
         });
 
         await test('controller: live HTTP scope — control sees 21 tools, admin 24; control admin-only REST is 403', async () => {
@@ -699,6 +714,7 @@ async function mcpToolNames(port, token) {
             assert.strictEqual(rotatedControl.adminToken, ADMIN);
             assert.strictEqual(rotatedControl.running, true);
             assert.strictEqual(rotatedControl.actualPort, actualPort);
+            assert.deepStrictEqual(rotatedControl.tokenGrace, [], 'default rotation has no grace');
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: CONTROL})).status, 401);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: ADMIN})).status, 200);
@@ -707,6 +723,7 @@ async function mcpToolNames(port, token) {
             assert.match(rotatedAdmin.adminToken, /^[A-Za-z0-9_-]{43}$/);
             assert.notStrictEqual(rotatedAdmin.adminToken, ADMIN);
             assert.strictEqual(rotatedAdmin.controlToken, rotatedControl.controlToken);
+            assert.deepStrictEqual(rotatedAdmin.tokenGrace, [], 'default rotation has no grace');
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: ADMIN})).status, 401);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedAdmin.adminToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
@@ -787,6 +804,148 @@ async function mcpToolNames(port, token) {
             await expectConnectionRefused(oldPort);
             assert.strictEqual((await request(freePort, 'GET', '/api/v1/system', {token: rotatedControlToken})).status, 200);
             assert.strictEqual((await request(freePort, 'GET', '/api/v1/system', {token: rotatedAdminToken})).status, 200);
+        });
+
+        await test('rotateToken grace: old tokens work with headers until expiry, view/status tracks grace, no token leaks', async () => {
+            const oldControl = rotatedControlToken;
+            const oldAdmin = rotatedAdminToken;
+            assert.ok(oldControl && oldAdmin, 'previous test should have rotated tokens');
+
+            // 非法 graceSeconds → 报错且不轮换
+            for (const bad of [3601, -1, 1.5, '300']) {
+                const invalid = await invokeIpc('agentApi:rotateToken', {scope: 'control', graceSeconds: bad});
+                assert.ok(invalid.error && invalid.error.includes('graceSeconds'), `grace ${String(bad)} should be rejected`);
+                assert.strictEqual(invalid.controlToken, oldControl);
+                assert.strictEqual(invalid.adminToken, oldAdmin);
+                assert.deepStrictEqual(invalid.tokenGrace, []);
+            }
+
+            // 轮换控制令牌，宽限 120 秒（时钟 12:00:00 → 12:02:00）
+            const graceControl = await invokeIpc('agentApi:rotateToken', {scope: 'control', graceSeconds: 120});
+            assert.strictEqual(graceControl.error, undefined);
+            assert.match(graceControl.controlToken, /^[A-Za-z0-9_-]{43}$/);
+            assert.notStrictEqual(graceControl.controlToken, oldControl);
+            assert.strictEqual(graceControl.adminToken, oldAdmin);
+            assert.strictEqual(graceControl.running, true);
+            assert.strictEqual(graceControl.actualPort, actualPort);
+            assert.ok(Array.isArray(graceControl.tokenGrace));
+            assert.deepStrictEqual(graceControl.tokenGrace, [{
+                scope: 'control',
+                rotatedAt: '2026-12-30T12:00:00.000Z',
+                expiresAt: '2026-12-30T12:02:00.000Z',
+                remainingSeconds: 120
+            }]);
+            assert.ok(!JSON.stringify(graceControl).includes(oldControl), 'view must not expose old token');
+
+            // 旧控制令牌宽限期内可用：REST 响应头带剩余时间/到期时间
+            const oldRes = await request(actualPort, 'GET', '/api/v1/system', {token: oldControl});
+            assert.strictEqual(oldRes.status, 200, oldRes.text);
+            assert.strictEqual(oldRes.headers.get('x-agent-token-grace-remaining-seconds'), '120');
+            assert.strictEqual(oldRes.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:02:00.000Z');
+            assert.strictEqual(oldRes.headers.get('cache-control'), 'no-store');
+            // 新令牌/管理令牌正常且不带宽限响应头
+            const newRes = await request(actualPort, 'GET', '/api/v1/system', {token: graceControl.controlToken});
+            assert.strictEqual(newRes.status, 200);
+            assert.strictEqual(newRes.headers.get('x-agent-token-grace-remaining-seconds'), null);
+            assert.strictEqual(newRes.headers.get('x-agent-token-grace-expires-at'), null);
+            const adminRes = await request(actualPort, 'GET', '/api/v1/system', {token: oldAdmin});
+            assert.strictEqual(adminRes.status, 200);
+            assert.strictEqual(adminRes.headers.get('x-agent-token-grace-remaining-seconds'), null);
+
+            // MCP 握手也带宽限响应头
+            const oldMcpInit = await mcp(actualPort, oldControl, {
+                jsonrpc: '2.0', id: 1, method: 'initialize',
+                params: {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'grace-test', version: '1'}}
+            });
+            assert.strictEqual(oldMcpInit.status, 200, oldMcpInit.text);
+            assert.strictEqual(oldMcpInit.headers.get('x-agent-token-grace-remaining-seconds'), '120');
+            assert.strictEqual(oldMcpInit.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:02:00.000Z');
+            const oldControlSession = oldMcpInit.headers.get('mcp-session-id');
+            assert.ok(oldControlSession);
+
+            // 时钟前进 30 秒（12:00:30）：轮换管理令牌，宽限 180 秒（第二参数形式）
+            clockNowMs += 30 * 1000;
+            const graceAdmin = await invokeIpc('agentApi:rotateToken', 'admin', {graceSeconds: 180});
+            assert.strictEqual(graceAdmin.error, undefined);
+            assert.match(graceAdmin.adminToken, /^[A-Za-z0-9_-]{43}$/);
+            assert.notStrictEqual(graceAdmin.adminToken, oldAdmin);
+            assert.strictEqual(graceAdmin.controlToken, graceControl.controlToken);
+            const graceByScope = new Map(graceAdmin.tokenGrace.map(item => [item.scope, item]));
+            assert.strictEqual(graceByScope.size, 2);
+            assert.strictEqual(graceByScope.get('control').remainingSeconds, 90);
+            assert.strictEqual(graceByScope.get('control').expiresAt, '2026-12-30T12:02:00.000Z');
+            assert.strictEqual(graceByScope.get('admin').rotatedAt, '2026-12-30T12:00:30.000Z');
+            assert.strictEqual(graceByScope.get('admin').expiresAt, '2026-12-30T12:03:30.000Z');
+            assert.strictEqual(graceByScope.get('admin').remainingSeconds, 180);
+            assert.ok(!JSON.stringify(graceAdmin).includes(oldControl), 'view must not expose old control token');
+            assert.ok(!JSON.stringify(graceAdmin).includes(oldAdmin), 'view must not expose old admin token');
+
+            const oldAdminRes = await request(actualPort, 'GET', '/api/v1/system', {token: oldAdmin});
+            assert.strictEqual(oldAdminRes.status, 200, oldAdminRes.text);
+            assert.strictEqual(oldAdminRes.headers.get('x-agent-token-grace-remaining-seconds'), '180');
+            assert.strictEqual(oldAdminRes.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:03:30.000Z');
+
+            // 旧控制令牌通过 MCP 调用工具仍为 control scope（21 工具）；旧管理令牌仍为 admin scope（24 工具）
+            const controlCall = await mcp(actualPort, oldControl, {
+                jsonrpc: '2.0', id: 2, method: 'tools/call',
+                params: {name: 'system_info', arguments: {}}
+            }, oldControlSession);
+            assert.strictEqual(controlCall.status, 200, controlCall.text);
+            assert.ok(!controlCall.json.result.isError, controlCall.text);
+            const controlList = await mcp(actualPort, oldControl, {
+                jsonrpc: '2.0', id: 3, method: 'tools/list'
+            }, oldControlSession);
+            assert.strictEqual(controlList.status, 200, controlList.text);
+            assert.strictEqual(controlList.json.result.tools.length, 21, 'old control token keeps control scope');
+            const oldAdminInit = await mcp(actualPort, oldAdmin, {
+                jsonrpc: '2.0', id: 4, method: 'initialize',
+                params: {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'grace-admin-test', version: '1'}}
+            });
+            assert.strictEqual(oldAdminInit.status, 200, oldAdminInit.text);
+            assert.strictEqual(oldAdminInit.headers.get('x-agent-token-grace-remaining-seconds'), '180');
+            const adminList = await mcp(actualPort, oldAdmin, {
+                jsonrpc: '2.0', id: 5, method: 'tools/list'
+            }, oldAdminInit.headers.get('mcp-session-id'));
+            assert.strictEqual(adminList.status, 200, adminList.text);
+            assert.strictEqual(adminList.json.result.tools.length, 24, 'old admin token keeps admin scope');
+
+            // 审计/发现文件不得出现旧令牌或宽限记录；配置文件中保留宽限记录（仅配置）
+            const auditText = fs.readFileSync(auditFile, 'utf8');
+            assert.ok(!auditText.includes(oldControl) && !auditText.includes(oldAdmin), 'audit must not contain tokens');
+            const discoveryText = fs.readFileSync(path.join(userDataDir, AGENT_API_INFO_FILE), 'utf8');
+            assert.ok(!/token|grace/i.test(discoveryText), 'discovery file must not contain token/grace');
+            const persisted = JSON.parse(fs.readFileSync(path.join(userDataDir, 'agent-api-settings.json'), 'utf8'));
+            assert.strictEqual(persisted.grace.control.token, oldControl);
+            assert.strictEqual(persisted.grace.admin.token, oldAdmin);
+
+            // 时钟推进到 control 宽限到期（12:02:00）：旧控制令牌严格 401 且无宽限头；admin 宽限仍有效
+            clockNowMs = Date.parse('2026-12-30T12:02:00.000Z');
+            const expiredControl = await request(actualPort, 'GET', '/api/v1/system', {token: oldControl});
+            assert.strictEqual(expiredControl.status, 401);
+            assert.strictEqual(expiredControl.headers.get('x-agent-token-grace-remaining-seconds'), null);
+            assert.strictEqual(expiredControl.headers.get('x-agent-token-grace-expires-at'), null);
+            // 已有 MCP 会话也不能让过期旧令牌复活
+            const expiredMcp = await mcp(actualPort, oldControl, {
+                jsonrpc: '2.0', id: 5, method: 'tools/call',
+                params: {name: 'system_info', arguments: {}}
+            }, oldControlSession);
+            assert.strictEqual(expiredMcp.status, 401);
+            assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: graceControl.controlToken})).status, 200);
+            const stillAdmin = await request(actualPort, 'GET', '/api/v1/system', {token: oldAdmin});
+            assert.strictEqual(stillAdmin.status, 200);
+            assert.strictEqual(stillAdmin.headers.get('x-agent-token-grace-remaining-seconds'), '90');
+            const viewAfterControlExpiry = await invokeIpc('agentApi:getSettings');
+            assert.deepStrictEqual(viewAfterControlExpiry.tokenGrace.map(item => item.scope), ['admin']);
+            assert.strictEqual(viewAfterControlExpiry.tokenGrace[0].remainingSeconds, 90);
+
+            // 时钟推进到 admin 宽限到期（12:03:30）：旧管理令牌 401，view 无宽限
+            clockNowMs = Date.parse('2026-12-30T12:03:30.000Z');
+            assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: oldAdmin})).status, 401);
+            const viewAfterAll = await invokeIpc('agentApi:getSettings');
+            assert.deepStrictEqual(viewAfterAll.tokenGrace, []);
+
+            rotatedControlToken = graceControl.controlToken;
+            rotatedAdminToken = graceAdmin.adminToken;
         });
 
         await test('controller: stop() closes port, removes discovery & rejects further use; unregister removes IPC', async () => {

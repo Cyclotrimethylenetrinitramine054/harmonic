@@ -5,8 +5,10 @@ import {
     type AgentApiSettingsPatch,
     type AgentApiSettingsView,
     type AgentAuditEntry,
+    type AgentTokenGraceStatus,
     type AgentTokenScope
 } from "./AgentApiSettingsService";
+import {buildDshConfigYaml, buildMcpConfigJson} from "./AgentApiClientConfig";
 import type {SettingsListenerScope} from "./SettingsListenerScope";
 
 /** 高级设置区「Agent / MCP 接口」用到的 DOM 元素 */
@@ -25,6 +27,12 @@ export interface AgentApiSettingsElements {
     copyMcpButton: HTMLButtonElement | null;
     copyRestButton: HTMLButtonElement | null;
     copyConfigButton: HTMLButtonElement | null;
+    /** 复制 DSH 配置 YAML（默认控制令牌 / 可选管理令牌） */
+    copyDshButton: HTMLButtonElement | null;
+    copyDshAdminButton: HTMLButtonElement | null;
+    /** 轮换宽限期下拉（秒）与当前宽限状态 */
+    rotateGraceSelect: HTMLSelectElement | null;
+    graceStatus: HTMLElement | null;
     /** 最近操作审计 */
     auditRefreshButton: HTMLButtonElement | null;
     auditList: HTMLElement | null;
@@ -33,6 +41,8 @@ export interface AgentApiSettingsElements {
 
 const AGENT_API_MIN_PORT = 1024;
 const AGENT_API_MAX_PORT = 65535;
+const AGENT_API_GRACE_MIN_SECONDS = 0;
+const AGENT_API_GRACE_MAX_SECONDS = 3600;
 /** 审计区展示的最近条目数（主进程默认上限 100，这里固定 10 条） */
 const AGENT_API_AUDIT_LIMIT = 10;
 const AUDIT_SUMMARY_MAX_LENGTH = 200;
@@ -100,6 +110,34 @@ function formatAuditTime(ts: string): string {
     if (Number.isNaN(date.getTime())) return ts || '—';
     const pad = (value: number): string => String(value).padStart(2, '0');
     return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatDateTime(iso: string): string {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso || '—';
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+        + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** 把秒数格式化为「X 小时 Y 分钟 / X 分 Y 秒 / X 秒」 */
+function formatDuration(totalSeconds: number): string {
+    const seconds = Math.max(0, Math.ceil(totalSeconds));
+    if (seconds >= 3600) {
+        const hours = Math.floor(seconds / 3600);
+        const minutes = Math.floor((seconds % 3600) / 60);
+        return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+    }
+    if (seconds >= 60) {
+        const minutes = Math.floor(seconds / 60);
+        const rest = seconds % 60;
+        return rest > 0 ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
+    }
+    return `${seconds} 秒`;
+}
+
+function scopeLabel(scope: AgentTokenScope): string {
+    return scope === 'admin' ? '管理令牌' : '控制令牌';
 }
 
 function stringifyAuditValue(value: unknown): string {
@@ -202,6 +240,12 @@ class AgentApiSettingsController {
         scope.listen(elements.copyConfigButton, 'click', () => {
             void this.handleCopyConfig();
         });
+        scope.listen(elements.copyDshButton, 'click', () => {
+            void this.handleCopyDsh('control');
+        });
+        scope.listen(elements.copyDshAdminButton, 'click', () => {
+            void this.handleCopyDsh('admin');
+        });
 
         // 最近操作：刷新按钮只重拉审计列表
         scope.listen(elements.auditRefreshButton, 'click', () => {
@@ -209,6 +253,7 @@ class AgentApiSettingsController {
         });
 
         if (elements.auditPath) elements.auditPath.textContent = '读取中…';
+        if (elements.graceStatus) elements.graceStatus.textContent = '读取中…';
         this.renderAuditMessage('暂无操作记录');
         this.updateControlAvailability();
     }
@@ -359,13 +404,17 @@ class AgentApiSettingsController {
 
         const isAdmin = scope === 'admin';
         const label = isAdmin ? '管理令牌' : '控制令牌';
+        const graceSeconds = this.getSelectedGraceSeconds();
+        const graceDuration = formatDuration(graceSeconds);
         let confirmed = false;
         try {
             confirmed = await appConfirmationService.confirm({
                 title: `轮换${label}`,
-                message: isAdmin
-                    ? '轮换后旧的管理令牌立即失效，使用该令牌的客户端需要改用新令牌；控制令牌不受影响。是否继续？'
-                    : '轮换后旧的控制令牌立即失效，已配置的 Agent 客户端（含复制的 MCP 配置）需要改用新令牌；管理令牌不受影响。是否继续？',
+                message: graceSeconds > 0
+                    ? `轮换后旧${label}将在 ${graceDuration}内继续有效（新旧令牌交替），到期后失效；使用旧令牌的客户端请在此期间改用新令牌。${isAdmin ? '控制令牌' : '管理令牌'}不受影响。是否继续？`
+                    : (isAdmin
+                        ? '轮换后旧的管理令牌立即失效，使用该令牌的客户端需要改用新令牌；控制令牌不受影响。是否继续？'
+                        : '轮换后旧的控制令牌立即失效，已配置的 Agent 客户端（含复制的 MCP 配置）需要改用新令牌；管理令牌不受影响。是否继续？'),
                 confirmText: `轮换${label}`,
                 cancelText: '取消',
                 type: 'warning'
@@ -380,7 +429,7 @@ class AgentApiSettingsController {
         const previousView = this.view;
         this.setBusy(true);
         try {
-            const view = await agentApiSettingsService.rotateToken(scope);
+            const view = await agentApiSettingsService.rotateToken(scope, graceSeconds);
             if (!view) {
                 this.renderUnavailable();
                 return;
@@ -391,7 +440,16 @@ class AgentApiSettingsController {
                 showToast(`Agent / MCP 接口：${view.error}`, 'error', 5000);
                 return;
             }
-            showToast(`${label}已轮换，旧令牌已失效`, 'success', 3000);
+            if (graceSeconds > 0) {
+                const grace = (view.tokenGrace ?? []).find(item => item.scope === scope);
+                if (grace) {
+                    showToast(`${label}已轮换，旧令牌将在 ${formatDuration(grace.remainingSeconds)}后失效（宽限期内仍可用）`, 'success', 3600);
+                } else {
+                    showToast(`${label}已轮换`, 'success', 2600);
+                }
+            } else {
+                showToast(`${label}已轮换，旧令牌已失效`, 'success', 3000);
+            }
         } catch (error) {
             console.error(`❌ Settings: 轮换 Agent / MCP ${label}失败:`, error);
             this.restoreView(previousView);
@@ -440,17 +498,44 @@ class AgentApiSettingsController {
             return;
         }
         // 默认给 Agent 的配置使用控制令牌（查询 + 播放控制），管理令牌不进入常规配置
-        const config = {
-            mcpServers: {
-                harmonic: {
-                    url: view.mcpUrl,
-                    headers: {
-                        Authorization: `Bearer ${view.controlToken}`
-                    }
-                }
-            }
-        };
-        await this.copyText(JSON.stringify(config, null, 2), '已复制 MCP 配置 JSON（使用控制令牌）');
+        try {
+            const config = buildMcpConfigJson({
+                mcpUrl: view.mcpUrl,
+                controlToken: view.controlToken,
+                adminToken: view.adminToken
+            }, 'control');
+            await this.copyText(config, '已复制 MCP 配置 JSON（使用控制令牌）');
+        } catch (error) {
+            console.error('❌ Settings: 生成 MCP 配置失败:', error);
+            showToast(`生成 MCP 配置失败：${getErrorMessage(error)}`, 'error', 4000);
+        }
+    }
+
+    private async handleCopyDsh(scope: AgentTokenScope): Promise<void> {
+        const view = this.view;
+        if (!view?.running || !view.mcpUrl) {
+            showToast('服务未运行，暂无 DSH 配置', 'error', 3000);
+            return;
+        }
+        const token = scope === 'admin' ? view.adminToken : view.controlToken;
+        if (!token) {
+            showToast(`当前没有可用的${scopeLabel(scope)}`, 'error', 3000);
+            return;
+        }
+        try {
+            const yaml = buildDshConfigYaml({
+                mcpUrl: view.mcpUrl,
+                controlToken: view.controlToken,
+                adminToken: view.adminToken
+            }, scope);
+            const successMessage = scope === 'admin'
+                ? '已复制 DSH 配置 YAML（使用管理令牌，权限更高）'
+                : '已复制 DSH 配置 YAML（使用控制令牌）';
+            await this.copyText(yaml, successMessage);
+        } catch (error) {
+            console.error('❌ Settings: 生成 DSH 配置失败:', error);
+            showToast(`生成 DSH 配置失败：${getErrorMessage(error)}`, 'error', 4000);
+        }
     }
 
     private async copyText(text: string, successMessage: string, fallbackInput: HTMLInputElement | null = null): Promise<void> {
@@ -492,6 +577,7 @@ class AgentApiSettingsController {
         if (elements.adminTokenInput) elements.adminTokenInput.value = view.adminToken;
         if (elements.auditPath) elements.auditPath.textContent = view.auditFile || '—';
         this.renderStatus(view);
+        this.renderGraceStatus(view);
         this.updateControlAvailability();
     }
 
@@ -505,6 +591,7 @@ class AgentApiSettingsController {
         if (elements?.toggle) elements.toggle.checked = false;
         if (elements?.portInput) elements.portInput.value = '';
         if (elements?.status) elements.status.textContent = '读取失败，请重新打开设置页重试';
+        if (elements?.graceStatus) elements.graceStatus.textContent = '读取失败';
         this.updateControlAvailability();
     }
 
@@ -525,6 +612,7 @@ class AgentApiSettingsController {
         if (elements.status) {
             elements.status.textContent = '当前版本不支持 Agent / MCP 接口（主进程未提供）';
         }
+        if (elements.graceStatus) elements.graceStatus.textContent = '不可用';
         if (elements.auditPath) elements.auditPath.textContent = '不可用';
         this.renderAuditMessage('当前版本不支持 Agent / MCP 接口');
         this.updateControlAvailability();
@@ -541,11 +629,53 @@ class AgentApiSettingsController {
 
         if (view.running) {
             const port = view.actualPort !== null ? view.actualPort : view.port;
-            status.textContent = `运行中 · 实际端口 ${port} · 仅监听 127.0.0.1`;
+            if (view.actualPort !== null && view.actualPort !== view.port) {
+                // 端口回退：明确提示配置端口被占用、已改用实际端口（复制出的配置也按实际端口）
+                status.textContent = `运行中 · 配置端口 ${view.port} 已被占用，已改用 ${view.actualPort} · 仅监听 127.0.0.1`;
+            } else {
+                status.textContent = `运行中 · 实际端口 ${port} · 仅监听 127.0.0.1`;
+            }
             return;
         }
 
         status.textContent = view.error ? `启动失败：${view.error}` : '已启用，但服务尚未运行';
+    }
+
+    /** 当前宽限状态：无宽限 / 新旧令牌交替中 + 到期时间与剩余时间 */
+    private renderGraceStatus(view: AgentApiSettingsView): void {
+        const status = this.elements?.graceStatus;
+        if (!status) return;
+
+        const entries: AgentTokenGraceStatus[] = (view.tokenGrace ?? [])
+            .filter(entry => entry && (entry.scope === 'control' || entry.scope === 'admin'));
+        if (entries.length === 0) {
+            status.textContent = '当前没有处于宽限期的旧令牌';
+            return;
+        }
+
+        const nowMs = Date.now();
+        const parts = entries.map(entry => {
+            const expiresAtMs = Date.parse(entry.expiresAt);
+            const remainingSeconds = Number.isFinite(expiresAtMs)
+                ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000))
+                : Math.max(0, Math.round(Number(entry.remainingSeconds) || 0));
+            if (remainingSeconds <= 0) {
+                return `${scopeLabel(entry.scope)}：宽限期已结束，旧令牌已失效`;
+            }
+            return `${scopeLabel(entry.scope)}：新旧交替中，旧令牌将于 ${formatDateTime(entry.expiresAt)} 失效`
+                + `（剩余约 ${formatDuration(remainingSeconds)}）`;
+        });
+        status.textContent = parts.join('；');
+    }
+
+    /** 读取「轮换宽限期」下拉框的值（秒）；非法值按 0（立即失效）处理 */
+    private getSelectedGraceSeconds(): number {
+        const raw = this.elements?.rotateGraceSelect?.value ?? '0';
+        const value = Number(raw);
+        if (!Number.isInteger(value) || value < AGENT_API_GRACE_MIN_SECONDS || value > AGENT_API_GRACE_MAX_SECONDS) {
+            return 0;
+        }
+        return value;
     }
 
     private renderAuditMessage(message: string): void {
@@ -651,6 +781,15 @@ class AgentApiSettingsController {
         if (elements.copyRestButton) elements.copyRestButton.disabled = !canCopyAddress || !view?.restBase;
         if (elements.copyConfigButton) {
             elements.copyConfigButton.disabled = !canCopyAddress || !view?.mcpUrl || !view?.controlToken;
+        }
+        if (elements.copyDshButton) {
+            elements.copyDshButton.disabled = !canCopyAddress || !view?.mcpUrl || !view?.controlToken;
+        }
+        if (elements.copyDshAdminButton) {
+            elements.copyDshAdminButton.disabled = !canCopyAddress || !view?.mcpUrl || !view?.adminToken;
+        }
+        if (elements.rotateGraceSelect) {
+            elements.rotateGraceSelect.disabled = disabled;
         }
         if (elements.auditRefreshButton) {
             elements.auditRefreshButton.disabled = !ready || this.busy || this.auditBusy;

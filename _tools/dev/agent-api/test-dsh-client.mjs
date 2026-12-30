@@ -18,7 +18,7 @@ import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 
 const require = createRequire(import.meta.url);
-const {agentModule} = require('./_paths.cjs');
+const {APP_ROOT, agentModule} = require('./_paths.cjs');
 const {
     EXPECTED_TOOL_NAMES,
     CONTROL_TOOL_NAMES,
@@ -270,6 +270,78 @@ try {
         const jump = await controlClient.callTool({name: 'playback_jump_to', arguments: {target: 0}});
         assert.ok(!jump.isError);
         assert.deepEqual(parseToolResult(jump).data.echo, {target: 0});
+    });
+
+    await test('E1：设置页生成的 DSH YAML 配置片段（解析后）可直接连接并使用控制令牌', async () => {
+        const ts = require(path.join(APP_ROOT, 'node_modules', 'typescript'));
+        const yaml = require(path.join(APP_ROOT, 'node_modules', 'js-yaml'));
+        const sourcePath = path.join(
+            APP_ROOT, 'src', 'renderer', 'src', 'features', 'settings', 'service', 'AgentApiClientConfig.ts'
+        );
+        const source = fs.readFileSync(sourcePath, 'utf8');
+        const compiled = ts.transpileModule(source, {
+            compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
+            fileName: sourcePath
+        }).outputText;
+        const moduleShim = {exports: {}};
+        new Function('exports', 'require', 'module', '__filename', '__dirname', compiled)(
+            moduleShim.exports, require, moduleShim, sourcePath, path.dirname(sourcePath)
+        );
+        const {buildDshConfigYaml} = moduleShim.exports;
+        const configText = buildDshConfigYaml({
+            mcpUrl: mcpUrl.href,
+            controlToken: TOKENS.control,
+            adminToken: TOKENS.admin
+        }, 'control');
+        const parsed = yaml.load(configText);
+        assert.ok(Array.isArray(parsed) && parsed.length === 1, 'YAML should parse to a single list entry');
+        const entry = parsed[0];
+        assert.equal(entry.id, 'mcp-harmonic');
+        assert.equal(entry.name, '@deepseek-ai/dsh-mcp-client');
+        assert.equal(entry.config.serverName, 'harmonic');
+        assert.equal(entry.config.transport, 'streamable-http');
+        assert.equal(entry.config.url, mcpUrl.href);
+        assert.equal(entry.config.headers.Authorization, `Bearer ${TOKENS.control}`);
+        assert.ok(entry.config.toolCallTimeoutMs > 25000);
+        assert.equal(entry.config.failOnStartupError, false);
+
+        // 直接使用片段里的 url + headers 构造 DSH 实际客户端 transport
+        const yamlTransport = new StreamableHTTPClientTransport(new URL(entry.config.url), {
+            fetch: instrumentedFetch,
+            requestInit: {headers: entry.config.headers}
+        });
+        const yamlClient = makeClient('yaml-control');
+        let connected = false;
+        let terminated = false;
+        try {
+            await yamlClient.connect(yamlTransport);
+            connected = true;
+            const listed = await yamlClient.listTools();
+            assert.equal(listed.tools.length, 21, 'control token from YAML sees 21 tools');
+            const call = await yamlClient.callTool({name: 'system_info', arguments: {}});
+            assert.ok(!call.isError);
+            assert.equal(parseToolResult(call).ok, true);
+            await yamlTransport.terminateSession();
+            terminated = true;
+        } finally {
+            if (connected && !terminated) {
+                try {
+                    await yamlTransport.terminateSession();
+                } catch {
+                    /* 忽略清理异常 */
+                }
+            }
+            try {
+                await yamlClient.close();
+            } catch {
+                /* 忽略清理异常 */
+            }
+            try {
+                await yamlTransport.close();
+            } catch {
+                /* 忽略清理异常 */
+            }
+        }
     });
 
     await test('DSH client 2.2.0：DELETE（terminateSession）清理两个会话，旧 session 返回 404', async () => {

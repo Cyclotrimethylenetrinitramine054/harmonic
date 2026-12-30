@@ -879,6 +879,97 @@ function assertToolsShape(tools) {
         }
     });
 
+    await test('grace: old token authenticates during grace with headers (REST+MCP), expires to 401; setTokens applies/clears grace', async () => {
+        let nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+        const oldControl = 'o'.repeat(43);
+        const oldAdmin = 'p'.repeat(43);
+        const newControl = 'n'.repeat(43);
+        const newAdmin = 'm'.repeat(43);
+        const registry = new ToolRegistry();
+        registerFakeTools(registry, ToolError);
+        const server = new AgentApiServer({
+            registry,
+            tokens: {control: newControl, admin: newAdmin},
+            grace: {
+                control: {token: oldControl, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:05:00.000Z'},
+                admin: {token: oldAdmin, rotatedAt: '2026-12-30T11:59:00.000Z', expiresAt: '2026-12-30T12:10:00.000Z'}
+            },
+            now: () => new Date(nowMs),
+            appVersion: APP_VERSION,
+            logger: () => {}
+        });
+        const port = await server.listen(0);
+        try {
+            const control = await api(port, 'GET', '/api/v1/system', {token: oldControl});
+            assert.strictEqual(control.status, 200, control.text);
+            assert.strictEqual(control.json.ok, true);
+            assert.strictEqual(control.headers.get('x-agent-token-grace-remaining-seconds'), '300');
+            assert.strictEqual(control.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:05:00.000Z');
+            assert.strictEqual(control.headers.get('cache-control'), 'no-store');
+
+            // 旧管理令牌调用管理专属工具在宽限期内仍可用，并带 600 秒响应头
+            const admin = await api(port, 'POST', '/api/v1/analysis/run', {token: oldAdmin, body: {}});
+            assert.strictEqual(admin.status, 200, admin.text);
+            assert.strictEqual(admin.headers.get('x-agent-token-grace-remaining-seconds'), '600');
+            assert.strictEqual(admin.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:10:00.000Z');
+
+            // MCP 握手同样带响应头（旧控制令牌 → 仍为 control scope）
+            const mcpInit = await api(port, 'POST', '/mcp', {
+                token: oldControl,
+                body: {
+                    jsonrpc: '2.0', id: 1, method: 'initialize',
+                    params: {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'grace-protocol', version: '1'}}
+                }
+            });
+            assert.strictEqual(mcpInit.status, 200, mcpInit.text);
+            assert.strictEqual(mcpInit.headers.get('x-agent-token-grace-remaining-seconds'), '300');
+            assert.strictEqual(mcpInit.headers.get('x-agent-token-grace-expires-at'), '2026-12-30T12:05:00.000Z');
+            const sessionId = mcpInit.headers.get('mcp-session-id');
+            assert.ok(sessionId);
+            const list = await api(port, 'POST', '/mcp', {
+                token: oldControl,
+                headers: {'Mcp-Session-Id': sessionId},
+                body: {jsonrpc: '2.0', id: 2, method: 'tools/list'}
+            });
+            assert.strictEqual(list.status, 200, list.text);
+            assert.strictEqual(list.json.result.tools.length, 21, 'old control token keeps control scope');
+            assert.strictEqual(list.headers.get('x-agent-token-grace-remaining-seconds'), '300');
+
+            // 当前令牌无宽限响应头
+            const fresh = await api(port, 'GET', '/api/v1/system', {token: newControl});
+            assert.strictEqual(fresh.status, 200);
+            assert.strictEqual(fresh.headers.get('x-agent-token-grace-remaining-seconds'), null);
+            assert.strictEqual(fresh.headers.get('x-agent-token-grace-expires-at'), null);
+
+            // 到期后旧令牌严格 401（无宽限响应头）；另一 scope 仍有效
+            nowMs = Date.parse('2026-12-30T12:05:00.000Z');
+            const expired = await api(port, 'GET', '/api/v1/system', {token: oldControl});
+            assert.strictEqual(expired.status, 401);
+            assert.strictEqual(expired.headers.get('x-agent-token-grace-remaining-seconds'), null);
+            assert.strictEqual(expired.headers.get('x-agent-token-grace-expires-at'), null);
+            const expiredMcp = await api(port, 'POST', '/mcp', {
+                token: oldControl,
+                headers: {'Mcp-Session-Id': sessionId},
+                body: {jsonrpc: '2.0', id: 3, method: 'tools/list'}
+            });
+            assert.strictEqual(expiredMcp.status, 401);
+            assert.strictEqual((await api(port, 'GET', '/api/v1/system', {token: oldAdmin})).status, 200);
+
+            // setTokens 带 grace：新轮换的旧令牌生效；不带 grace：旧宽限清空
+            server.setTokens({control: newControl, admin: newAdmin}, {
+                control: {token: oldControl, rotatedAt: '2026-12-30T12:00:00.000Z', expiresAt: '2026-12-30T12:06:00.000Z'}
+            });
+            const activeGrace = await api(port, 'GET', '/api/v1/system', {token: oldControl});
+            assert.strictEqual(activeGrace.status, 200);
+            assert.strictEqual(activeGrace.headers.get('x-agent-token-grace-remaining-seconds'), '60');
+            server.setTokens({control: newControl, admin: newAdmin});
+            assert.strictEqual((await api(port, 'GET', '/api/v1/system', {token: oldControl})).status, 401);
+            assert.strictEqual((await api(port, 'GET', '/api/v1/system', {token: newControl})).status, 200);
+        } finally {
+            server.close();
+        }
+    });
+
     await test('rest: error codes map to HTTP status; internal error does not leak stack', async () => {
         const started = await startServer();
         const port = started.port;

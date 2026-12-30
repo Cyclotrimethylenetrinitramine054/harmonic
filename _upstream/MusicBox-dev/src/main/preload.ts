@@ -641,8 +641,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
         getSettings: () => ipcRenderer.invoke('agentApi:getSettings'),
         updateSettings: (patch: { enabled?: boolean; port?: number }) =>
             ipcRenderer.invoke('agentApi:updateSettings', patch),
-        rotateToken: (scope: 'control' | 'admin') =>
-            ipcRenderer.invoke('agentApi:rotateToken', scope),
+        rotateToken: (scope: 'control' | 'admin', graceSeconds?: number) =>
+            ipcRenderer.invoke('agentApi:rotateToken',
+                graceSeconds === undefined ? scope : {scope, graceSeconds}),
         getAudit: (limit?: number) =>
             ipcRenderer.invoke('agentApi:getAudit', limit),
     },
@@ -691,4 +692,3 @@ contextBridge.exposeInMainWorld('electronAPI', {
         }
     },
 });
-
