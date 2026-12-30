@@ -32,6 +32,28 @@ HARMONIC 的核心不是"又一个播放器"，而是**内容驱动的连续播�
 
 ---
 
+## 主要功能
+
+- **曲库与分析**：添加/移除音乐文件夹、递归与增量扫描、内嵌标签解析与文件名兜底、全库搜索；本地 CLAP 音频内容分析（风格 / 情绪 / BPM / 调性 / 效价等标签，支持手动标签覆盖与稳定内容哈希 `contentId`）。
+- **播放**：顺序 / 列表循环 / 单曲循环 / 随机洗牌 / 相似电台（可控探索度）、播放队列（下一首插入、跳转、移除、拖拽）、断点续播、gapless、WASAPI 独占与共享模式回退、输出设备选择、均衡器。
+- **歌单与收藏**：手动歌单（创建 / 重命名 / 增删 / 排序）、红心收藏、最近播放。
+- **媒体与界面**：专辑 / 歌手 / 文件夹 / 格式分组浏览；封面（内嵌 / 本地 / iTunes 官方接口与自定义模板）；歌词（本地 LRC、内嵌 USLT/SYLT、在线歌词源）；桌面歌词（置顶双行、行级高亮）；迷你模式、深浅主题、系统托盘、SMTC 媒体控制与全局媒体键。
+- **扩展**：插件宿主（支持从文件安装扩展）、网络盘（WebDAV 等）、自定义封面 / 歌词来源。
+- **自动化**：内置本地 **Agent / MCP + REST 接口**（见下节）。
+
+## Agent / MCP 接口（内置）
+
+应用内置本地 **MCP（Streamable HTTP）+ REST API**，默认随应用启动且只监听 `127.0.0.1`。在「设置 → 高级 → Agent / MCP 接口」可以查看 / 复制令牌与地址、开关服务、修改端口、选择令牌轮换宽限期，并查看最近操作。
+
+- **37 个 MCP 工具 / 37 条 REST 路由**（`http://127.0.0.1:<实际端口>/mcp` 与 `/api/v1`），按令牌分级：**控制令牌** 可用 34 个（查询、播放与队列控制、歌单 / 收藏写入、作业查询 / 取消），**管理令牌** 可用 37 个（额外允许添加曲目 / 目录、触发分析）。设置页可一键复制通用 MCP 配置 JSON，或可直接粘贴到 DSH 的 YAML 配置。
+- **能力**：曲库检索与筛选、单曲详情（元数据、有效标签及来源、封面 / 歌词信息）、稳定内容 ID（`fileId` / `contentId` / 文件路径均可作曲目引用）、只读相似推荐（与电台同一打分，可返回各分量贡献）、歌单创建 / 加曲 / 移除 / 重命名、收藏与最近播放、完整播放 / 队列操作、请求级电台探索度、长轮询等待播放状态变化、长任务作业化（`wait:false` 返回 `jobId`，用 `job_status` / `job_cancel` 查询与取消）。
+- **可靠性与安全**：写工具 `clientRequestId` 幂等、`playlist_play` 操作记录与查询、可取消的待执行写命令与最新意图优先、双令牌独立轮换（可选宽限期与剩余时间响应头）、操作审计（`<userData>/agent-audit.jsonl`，脱敏且不含令牌）、端口被占用时自动回退并以 `<userData>/agent-api-info.json` 公布实际端口（不含令牌）。MCP 客户端兼容 `2025-06-18` / `2025-11-25` 会话与 DSH 的版本探测回退。
+- **鉴权**：两枚随机令牌保存在 `<userData>/agent-api-settings.json`，所有请求需 `Authorization: Bearer <令牌>`；默认端口 `39821`（被占用时自动回退系统分配端口）。
+
+> 本机开发文档 `docs/34-Agent接口使用说明.md` 含完整工具 / 参数 / 错误码 / 验收清单（`docs/` 不随公开仓库分发）；接口测试说明见 [`_tools/dev/agent-api/README.md`](_tools/dev/agent-api/README.md)。
+
+---
+
 ## 它是什么
 
 | 层 | 位置 | 职责 |
@@ -93,7 +115,7 @@ npm run install:rs
 npm run dev
 ```
 
-打包：`npm run build:win`（输出到 `_upstream/MusicBox-dev/dist-package/`）。
+打包：`npm run build:win`（输出到 `_upstream/MusicBox-dev/dist-package/`）。本机正式发布流程使用 `_tools/etmp/build-release.ps1 -SkipLegacy`（需提权；产出免安装文件夹版与安装包到 `release/`，脚本不入库）。
 
 ### 3. 浏览器端原型（可选）
 
@@ -144,7 +166,7 @@ npm run dev
 - **模型许可**：CLAP 权重需自行下载，商用前请核对模型卡条款；随包分发时会触发的
   GPL/LGPL 义务见安装目录内的 `THIRD-PARTY-NOTICES.txt`。
 - **下载源**：第三方音源插件方案未实装。
-- **无自动化测试**：当前靠验证脚本（`_tools/dev/`）与人工冒烟，见 `_upstream/MusicBox-dev/AGENTS.md`。
+- **测试**：Agent / MCP 接口有可复现自动化测试 [`_tools/dev/agent-api/run-tests.cjs`](_tools/dev/agent-api/run-tests.cjs)（13 步：配置与令牌、工具契约、REST/MCP 协议、控制器、渲染端队列与等待、作业化、内容 ID 与相似推荐、曲库写与详情、真实 MCP SDK 1.32.2 与 DSH 客户端 2.2.0）；其余功能仍以验证脚本与人工冒烟为主，见 `_upstream/MusicBox-dev/AGENTS.md`。
 - `_upstream/MusicBox-dev/.github/workflows/` 里的 CI 配置在这个仓库**不会生效**（GitHub 只读仓库根的 `.github/`），保留仅为上游同步方便。
 
 ---
