@@ -297,6 +297,10 @@ export class Application {
             // 加载音乐库缓存（可能很慢）
             const libraryCacheManager = await this.container.get<any>('libraryCacheManager');
             await libraryCacheManager.loadCache();
+            // 后台低并发补齐旧缓存/新曲目的稳定内容 ID（不阻塞启动、不阻塞搜索热路径）
+            if (typeof libraryCacheManager.scheduleContentIdBackfill === 'function') {
+                libraryCacheManager.scheduleContentIdBackfill();
+            }
             console.log('✅ 音乐库缓存加载完成');
 
             this.windowManager.sendToMainWindow('library:updated', libraryCacheManager.getAllTracks());

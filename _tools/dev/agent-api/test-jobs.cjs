@@ -6,7 +6,7 @@
  * 覆盖：
  * - AgentJobService：queued/running/completed/failed/canceled/canceling 生命周期、取消（排队/运行/终态/幂等）、
  *   TTL 过期、最大条数淘汰与 BUSY；
- * - 工具/schema/scope/REST 路由：28 工具（admin 28 / control 25）、job_status/job_cancel 为 control、
+ * - 工具/schema/scope/REST 路由：29 工具（admin 29 / control 26）、job_status/job_cancel 为 control、
  *   wait/waitMs 参数校验、GET /api/v1/jobs/status 与 POST /api/v1/jobs/cancel；
  * - library_add_folder / library_add_tracks：默认同步兼容 + jobId、wait:false 快速返回、waitMs 上限不抛超时、
  *   进度计数、取消（当前批次/当前文件结束后停）、失败状态、clientRequestId 幂等；
@@ -716,10 +716,10 @@ async function main() {
 
     // =====================================================================
     await group('工具定义 / scope / REST 路由', async () => {
-        eq('工具总数 28', TOOL_DEFINITIONS.length, 28);
+        eq('工具总数 29', TOOL_DEFINITIONS.length, 29);
         const minimal = new ToolRegistry();
-        eq('admin 可用 28', minimal.list('admin').length, 28);
-        eq('control 可用 25', minimal.list('control').length, 25);
+        eq('admin 可用 29', minimal.list('admin').length, 29);
+        eq('control 可用 26', minimal.list('control').length, 26);
         const defMap = new Map(TOOL_DEFINITIONS.map((d) => [d.name, d]));
         eq('job_status/job_cancel 为 control 只读/写工具', [
             defMap.get('job_status').requiredScope,
@@ -738,7 +738,7 @@ async function main() {
             ], ['boolean', 'integer', 0, 600000]);
         }
         const routeKeys = AGENT_REST_ROUTES.map((r) => `${r.method} ${r.path}`);
-        eq('REST 路由数 28', AGENT_REST_ROUTES.length, 28);
+        eq('REST 路由数 29', AGENT_REST_ROUTES.length, 29);
         ok('REST 含 job 路由', routeKeys.includes('GET /api/v1/jobs/status') && routeKeys.includes('POST /api/v1/jobs/cancel'));
 
         const seen = [];

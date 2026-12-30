@@ -2,8 +2,8 @@
 
 /**
  * Agent API 协议层测试（P0 + P1）：AgentApiServer / AgentAuth / McpHandler / RestRouter（假 executor，纯 Node，无 Electron）。
- * 覆盖：28 工具、control(25)/admin(28) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
- * MCP 会话不绑定 scope、REST 28 条路由（含 5 条 P0 + 2 条 job + 2 条 wait/cancel-pending）、幂等 clientRequestId、鉴权/边界。
+ * 覆盖：29 工具、control(26)/admin(29) 可见性、tools/list 不暴露 requiredScope、双令牌与旧单令牌兼容、
+ * MCP 会话不绑定 scope、REST 29 条路由（含 5 条 P0 + 2 条 job + 2 条 wait/cancel-pending + 1 条 library/similar）、幂等 clientRequestId、鉴权/边界。
  * 依赖：先由 run-tests.cjs 把主进程编译到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-protocol.cjs
  */
@@ -301,7 +301,7 @@ function assertToolsShape(tools) {
                 token: LEGACY_TOKEN, sessionId
             });
             assert.strictEqual(list.status, 200);
-            assert.strictEqual(list.json.result.tools.length, 28);
+            assert.strictEqual(list.json.result.tools.length, 29);
         } finally {
             legacy.server.close();
         }
@@ -334,7 +334,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp: session enforcement, notification 202, ping, tools/list (28) without requiredScope and protocol header', async () => {
+    await test('mcp: session enforcement, notification 202, ping, tools/list (29) without requiredScope and protocol header', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -357,12 +357,12 @@ function assertToolsShape(tools) {
             const list = await mcp(port, {jsonrpc: '2.0', id: 8, method: 'tools/list'}, {sessionId});
             assert.strictEqual(list.status, 200);
             const tools = list.json.result.tools;
-            assert.strictEqual(TOOL_DEFINITIONS.length, 28);
-            assert.strictEqual(tools.length, 28);
+            assert.strictEqual(TOOL_DEFINITIONS.length, 29);
+            assert.strictEqual(tools.length, 29);
             assert.deepStrictEqual(tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             // registry.list() 内部带 requiredScope；对外 MCP 响应只含 4 个标准字段
             const internal = started.registry.list();
-            assert.strictEqual(internal.length, 28);
+            assert.strictEqual(internal.length, 29);
             assert.ok(internal.every(tool => tool.requiredScope === 'control' || tool.requiredScope === 'admin'));
             assertToolsShape(tools);
 
@@ -390,7 +390,7 @@ function assertToolsShape(tools) {
         }
     });
 
-    await test('mcp scope: control sees 25, admin 28, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
+    await test('mcp scope: control sees 26, admin 29, session not bound to scope, admin-only call FORBIDDEN envelope', async () => {
         const started = await startServer();
         const port = started.port;
         try {
@@ -400,7 +400,7 @@ function assertToolsShape(tools) {
                 sessionId: adminSession, token: TOKENS.admin
             });
             assert.strictEqual(adminList.status, 200);
-            assert.strictEqual(adminList.json.result.tools.length, 28);
+            assert.strictEqual(adminList.json.result.tools.length, 29);
             assert.deepStrictEqual(adminList.json.result.tools.map(tool => tool.name), EXPECTED_TOOL_NAMES);
             assertToolsShape(adminList.json.result.tools);
 
@@ -409,7 +409,7 @@ function assertToolsShape(tools) {
                 sessionId: controlSession, token: TOKENS.control
             });
             assert.strictEqual(controlList.status, 200);
-            assert.strictEqual(controlList.json.result.tools.length, 25);
+            assert.strictEqual(controlList.json.result.tools.length, 26);
             const controlNames = controlList.json.result.tools.map(tool => tool.name);
             assert.deepStrictEqual(controlNames, CONTROL_TOOL_NAMES);
             for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
@@ -417,21 +417,21 @@ function assertToolsShape(tools) {
             }
             assertToolsShape(controlList.json.result.tools);
 
-            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（23）
+            // 同一个 admin 会话，换 control 令牌请求 → 按当次请求令牌裁决（26）
             const mixedList = await mcp(port, {jsonrpc: '2.0', id: 4, method: 'tools/list'}, {
                 sessionId: adminSession, token: TOKENS.control
             });
             assert.strictEqual(mixedList.status, 200);
-            assert.strictEqual(mixedList.json.result.tools.length, 25);
+            assert.strictEqual(mixedList.json.result.tools.length, 26);
             const mixedAdminList = await mcp(port, {jsonrpc: '2.0', id: 5, method: 'tools/list'}, {
                 sessionId: controlSession, token: TOKENS.admin
             });
             assert.strictEqual(mixedAdminList.status, 200);
-            assert.strictEqual(mixedAdminList.json.result.tools.length, 28);
+            assert.strictEqual(mixedAdminList.json.result.tools.length, 29);
 
             // registry.list(scope)
-            assert.strictEqual(started.registry.list('control').length, 25);
-            assert.strictEqual(started.registry.list('admin').length, 28);
+            assert.strictEqual(started.registry.list('control').length, 26);
+            assert.strictEqual(started.registry.list('admin').length, 29);
             assert.ok(started.registry.list('control').every(tool => tool.requiredScope === 'control'));
             assert.deepStrictEqual(started.registry.list('control').map(tool => tool.name), CONTROL_TOOL_NAMES);
 
@@ -734,11 +734,11 @@ function assertToolsShape(tools) {
     });
 
     // ---------------------------------------------------------------- REST
-    await test('rest: all 28 routes cover 28 tools, with query coercion, body passthrough and 9 new routes', async () => {
-        assert.strictEqual(TOOL_DEFINITIONS.length, 28);
-        assert.strictEqual(AGENT_REST_ROUTES.length, 28);
+    await test('rest: all 29 routes cover 29 tools, with query coercion, body passthrough and 10 new routes', async () => {
+        assert.strictEqual(TOOL_DEFINITIONS.length, 29);
+        assert.strictEqual(AGENT_REST_ROUTES.length, 29);
         const routeKeys = AGENT_REST_ROUTES.map(route => `${route.method} ${route.path}`);
-        assert.strictEqual(new Set(routeKeys).size, 28);
+        assert.strictEqual(new Set(routeKeys).size, 29);
         assert.deepStrictEqual(
             AGENT_REST_ROUTES.map(route => route.tool).sort(),
             TOOL_DEFINITIONS.map(tool => tool.name).sort()
@@ -773,6 +773,16 @@ function assertToolsShape(tools) {
 
             const analyzedFalse = await api(port, 'GET', '/api/v1/library/tracks?analyzed=false');
             assert.strictEqual(analyzedFalse.json.data.echo.analyzed, false);
+
+            const similar = await api(port, 'GET',
+                '/api/v1/library/similar?seed=id-a&k=5&explain=true&pool=id-a&pool=id-b');
+            assert.strictEqual(similar.status, 200, similar.text);
+            assert.deepStrictEqual(similar.json.data.echo, {
+                seed: 'id-a', k: 5, explain: true, pool: ['id-a', 'id-b']
+            });
+            const similarMinimal = await api(port, 'GET', '/api/v1/library/similar?seed=id-a');
+            assert.strictEqual(similarMinimal.status, 200, similarMinimal.text);
+            assert.deepStrictEqual(similarMinimal.json.data.echo, {seed: 'id-a'});
 
             const playlists = await api(port, 'GET', '/api/v1/library/playlists');
             assert.deepStrictEqual(playlists.json.data.echo, {});
@@ -983,6 +993,9 @@ function assertToolsShape(tools) {
                 {path: '/api/v1/library/tracks?bogus=1', status: 400, code: 'INVALID_ARGUMENT'},
                 {path: '/api/v1/library/tracks?limit=0', status: 400, code: 'INVALID_ARGUMENT'},
                 {path: '/api/v1/library/tracks?math=NaN', status: 400, code: 'INVALID_ARGUMENT'},
+                {path: '/api/v1/library/similar?seed=x&k=0', status: 400, code: 'INVALID_ARGUMENT'},
+                {path: '/api/v1/library/similar?k=5', status: 400, code: 'INVALID_ARGUMENT'},
+                {path: '/api/v1/library/similar?seed=missing', status: 404, code: 'TRACK_NOT_FOUND'},
                 {path: '/api/v1/library/playlists/lookup?name=missing', status: 404, code: 'PLAYLIST_NOT_FOUND'},
                 {path: '/api/v1/library/tracks?text=ambiguous', status: 409, code: 'PLAYLIST_AMBIGUOUS'},
                 {path: '/api/v1/library/tracks?text=queue-empty', status: 409, code: 'QUEUE_EMPTY'},

@@ -3,7 +3,7 @@
  *
  * 目的：验证 DSH 实际使用的客户端配置 versionNegotiation:{mode:'auto'} 会先以 2026-07-28 发起
  * server/discover 探测，被本服务（仅支持 2025-06-18 / 2025-11-25）以 400 拒绝后，自动回退 legacy
- * 并完成 initialize → tools/list(admin 28 / control 25) → tools/call（含 FORBIDDEN 与 P1 新工具）→ session 清理。
+ * 并完成 initialize → tools/list(admin 29 / control 26) → tools/call（含 FORBIDDEN 与 P1 新工具）→ session 清理。
  *
  * 运行（必须用 DSH 的 Electron 以 Node 模式；run-tests.cjs 会自动这样做）：
  *   ELECTRON_RUN_AS_NODE=1 "E:/DSH_D/DeepSeek Harness.exe" _tools/dev/agent-api/test-dsh-client.mjs
@@ -181,9 +181,9 @@ try {
         console.log(`      回退握手：initialize protocolVersion=${initialize.bodyProtocolVersion} → HTTP ${initialize.status}，session=${adminTransport.sessionId.slice(0, 8)}…`);
     });
 
-    await test('DSH client 2.2.0：admin tools/list 28 个工具，名字与 ToolRegistry 一致且不含 requiredScope', async () => {
+    await test('DSH client 2.2.0：admin tools/list 29 个工具，名字与 ToolRegistry 一致且不含 requiredScope', async () => {
         const listed = await adminClient.listTools();
-        assert.equal(listed.tools.length, 28);
+        assert.equal(listed.tools.length, 29);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, EXPECTED_TOOL_NAMES);
         assert.deepEqual(names, registry.list().map(tool => tool.name));
@@ -236,7 +236,7 @@ try {
         assert.equal(parseToolResult(cancel).data.cancelledCount, 0);
     });
 
-    await test('DSH client 2.2.0：control 独立连接 tools/list 25；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
+    await test('DSH client 2.2.0：control 独立连接 tools/list 26；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
         await controlClient.connect(controlTransport);
         controlConnected = true;
         assert.match(controlTransport.sessionId ?? '', /^[A-Za-z0-9_-]{43}$/);
@@ -251,7 +251,7 @@ try {
         assert.ok(['2025-06-18', '2025-11-25'].includes(controlInit.bodyProtocolVersion));
 
         const listed = await controlClient.listTools();
-        assert.equal(listed.tools.length, 25);
+        assert.equal(listed.tools.length, 26);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, CONTROL_TOOL_NAMES);
         for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {

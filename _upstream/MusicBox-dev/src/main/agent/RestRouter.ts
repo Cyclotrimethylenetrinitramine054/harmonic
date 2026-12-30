@@ -20,6 +20,7 @@ export const AGENT_REST_ROUTES: readonly ToolRoute[] = [
     {method: 'GET', path: '/api/v1/system', tool: 'system_info'},
     {method: 'GET', path: '/api/v1/library/folders', tool: 'library_get_folders'},
     {method: 'GET', path: '/api/v1/library/tracks', tool: 'library_search_tracks'},
+    {method: 'GET', path: '/api/v1/library/similar', tool: 'library_similar_tracks'},
     {method: 'GET', path: '/api/v1/library/playlists', tool: 'library_list_playlists'},
     {method: 'GET', path: '/api/v1/library/playlists/lookup', tool: 'library_get_playlist'},
     {method: 'POST', path: '/api/v1/library/tracks', tool: 'library_add_tracks'},

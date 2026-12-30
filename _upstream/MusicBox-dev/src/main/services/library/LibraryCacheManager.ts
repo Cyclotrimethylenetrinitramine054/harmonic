@@ -7,6 +7,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import {app} from 'electron';
 import {NetworkFileAdapter} from '../network/NetworkFileAdapter';
+import {computeFileContentId, normalizeContentId} from './contentId';
 
 export interface TrackData {
     title?: string;
@@ -28,6 +29,11 @@ export interface CachedTrack {
     lastModified: number;
     addedToCache: number;
     hasCover: boolean;
+    /**
+     * 稳定内容 ID：`sha256:<64 位小写十六进制>`（文件全部原始字节的 SHA-256）。
+     * 可选：旧缓存/未计算/网络盘/不可读文件没有该字段；与 fileId 并存，不改 fileId 语义。
+     */
+    contentId?: string;
     title?: string;
     artist?: string;
     album?: string;
@@ -82,6 +88,50 @@ interface FileStat {
     mtime: Date;
 }
 
+export interface ContentIdBackfillOptions {
+    /** 并发读取文件数（默认 2，夹取 1..8） */
+    concurrency?: number;
+    /** 本次最多尝试的曲目数（默认全部缺失项） */
+    limit?: number;
+    /** 每完成一首回调一次（测试/诊断用） */
+    onProgress?: (progress: ContentIdBackfillProgress) => void;
+}
+
+export interface ContentIdBackfillProgress {
+    total: number;
+    processed: number;
+    computed: number;
+    failed: number;
+    skipped: number;
+}
+
+export interface ContentIdBackfillResult {
+    /** 曲库中没有合法 contentId 的曲目总数（含网络盘/无路径跳过项） */
+    totalMissing: number;
+    /** 本次实际尝试计算的数量（受 limit 限制） */
+    attempted: number;
+    /** 完成尝试数（成功 + 失败） */
+    processed: number;
+    computed: number;
+    failed: number;
+    /** 网络盘/无路径等不适合本地哈希而跳过的数量 */
+    skipped: number;
+    /** 本次结束后仍缺少 contentId 的本地曲目数 */
+    remaining: number;
+}
+
+function normalizePathKey(filePath: string): string {
+    return String(filePath ?? '').replace(/\//g, '\\').toLowerCase();
+}
+
+function existsSyncSafe(filePath: string): boolean {
+    try {
+        return !!filePath && fs.existsSync(filePath);
+    } catch {
+        return false;
+    }
+}
+
 const defaultCache: CacheData = {
     lastUpdated: Date.now(),
     scannedDirectories: [],
@@ -104,11 +154,29 @@ export class LibraryCacheManager {
     private cache: CacheData;
     private _saveTimer: NodeJS.Timeout | null = null;
     private _pendingSave = false;
+    /** contentId 计算的去重表：同一路径同时只读一次文件（记录所属曲目对象，便于重扫替换后重试） */
+    private contentIdInFlight = new Map<string, {track: CachedTrack; promise: Promise<string | null>}>();
+    private backfillPromise: Promise<void> | null = null;
+    private backfillQueued = false;
+    /** contentId → 曲目列表的惰性索引；任何曲目/字段变更都会置空，下次查询重建 */
+    private contentIdIndex: Map<string, CachedTrack[]> | null = null;
 
-    constructor(networkFileAdapter: NetworkFileAdapter | null = null) {
+    constructor(networkFileAdapter: NetworkFileAdapter | null = null, options: {cacheFilePath?: string} = {}) {
         this.networkFileAdapter = networkFileAdapter;
-        this.cache = {...defaultCache, statistics: {...defaultCache.statistics}};
+        // 深拷贝可变数组：defaultCache 是模块级对象，不能与实例共享数组引用
+        this.cache = {
+            ...defaultCache,
+            scannedDirectories: [],
+            tracks: [],
+            playlists: [],
+            ignoredFiles: [],
+            statistics: {...defaultCache.statistics}
+        };
 
+        if (options.cacheFilePath) {
+            this.cacheFilePath = options.cacheFilePath;
+            return;
+        }
         try {
             const userDataPath = app.getPath('userData');
             this.cacheFilePath = path.join(userDataPath, this.cacheFileName);
@@ -129,6 +197,215 @@ export class LibraryCacheManager {
         return !!(filePath && filePath.startsWith('network://'));
     }
 
+    // ── 稳定内容 ID（contentId） ─────────────────────────────
+
+    /**
+     * 确保单首曲目已计算 contentId（惰性、去重、容错）。
+     * - 已有合法 contentId：直接返回；
+     * - 网络盘（network://）、路径缺失、文件不可读：返回 null（不删除曲目、不抛异常）；
+     * - 同一路径并发调用共享同一次流式哈希；
+     * - 计算期间条目被替换/移除时不写入旧对象，避免复活过期数据。
+     */
+    async ensureContentId(trackOrFileId: CachedTrack | string): Promise<string | null> {
+        let track: CachedTrack | undefined;
+        if (typeof trackOrFileId === 'string') {
+            track = this.cache.tracks.find(t => t.fileId === trackOrFileId);
+        } else if (trackOrFileId && typeof trackOrFileId === 'object') {
+            track = trackOrFileId;
+        }
+        if (!track) return null;
+        if (!this.cache.tracks.includes(track)) {
+            // 传入的是已被替换的旧对象：按 fileId + filePath 重新定位当前条目
+            const current = this.cache.tracks.find(t => t.fileId === track!.fileId && t.filePath === track!.filePath);
+            if (!current) return null;
+            track = current;
+        }
+        const existingContentId = normalizeContentId(track.contentId);
+        if (existingContentId) return existingContentId;
+        if (!track.filePath || this.isNetworkPath(track.filePath)) return null;
+
+        const key = normalizePathKey(track.filePath);
+        const inFlight = this.contentIdInFlight.get(key);
+        if (inFlight) {
+            if (inFlight.track === track) return inFlight.promise;
+            // 该路径上一轮计算属于已被重扫替换的旧条目：等它结束后为当前条目重试
+            await inFlight.promise;
+            return this.ensureContentId(track);
+        }
+
+        const target = track;
+        const entry: {track: CachedTrack; promise: Promise<string | null>} = {
+            track,
+            promise: Promise.resolve(null)
+        };
+        const pending = (async (): Promise<string | null> => {
+            try {
+                const contentId = await computeFileContentId(target.filePath);
+                // 计算期间条目可能已被重扫替换/删除：只写回仍在缓存中的同一对象
+                if (!this.cache.tracks.includes(target)) return null;
+                const now = normalizeContentId(target.contentId);
+                if (now) return now;
+                target.contentId = contentId;
+                this.contentIdIndex = null;
+                // 懒计算的结果也需要落盘，避免重启后丢失；走防抖保存，不阻塞调用方
+                this.scheduleSave(1500);
+                return contentId;
+            } catch {
+                // 文件不存在/无权限/读取中断等：保留原条目与已有字段，不报错
+                return null;
+            } finally {
+                if (this.contentIdInFlight.get(key) === entry) this.contentIdInFlight.delete(key);
+            }
+        })();
+        entry.promise = pending;
+        this.contentIdInFlight.set(key, entry);
+        return pending;
+    }
+
+    private isTrackFileAccessible(track: CachedTrack): boolean {
+        if (!track || typeof track.filePath !== 'string' || !track.filePath) return false;
+        if (this.isNetworkPath(track.filePath)) return true;
+        return existsSyncSafe(track.filePath);
+    }
+
+    private getContentIdIndex(): Map<string, CachedTrack[]> {
+        if (this.contentIdIndex) return this.contentIdIndex;
+        const index = new Map<string, CachedTrack[]>();
+        for (const track of this.cache.tracks) {
+            const id = normalizeContentId(track.contentId);
+            if (!id) continue;
+            const list = index.get(id);
+            if (list) list.push(track);
+            else index.set(id, [track]);
+        }
+        this.contentIdIndex = index;
+        return index;
+    }
+
+    /**
+     * 按 contentId 取其「当前曲目」：优先文件仍存在（本地）的条目；
+     * 多个重复副本按 addedToCache 最新者优先（移动/重扫后的新条目）。无匹配返回 undefined。
+     */
+    getTrackByContentId(contentId: string): CachedTrack | undefined {
+        const wanted = normalizeContentId(contentId);
+        if (!wanted) return undefined;
+        const matches = this.getContentIdIndex().get(wanted);
+        if (!matches || matches.length === 0) return undefined;
+        if (matches.length === 1) return matches[0];
+        const accessible = matches.filter(t => this.isTrackFileAccessible(t));
+        const pool = accessible.length > 0 ? accessible : matches;
+        let best = pool[0];
+        for (const candidate of pool) {
+            const added = typeof candidate.addedToCache === 'number' ? candidate.addedToCache : 0;
+            const bestAdded = typeof best.addedToCache === 'number' ? best.addedToCache : 0;
+            if (added >= bestAdded) best = candidate;
+        }
+        return best;
+    }
+
+    /**
+     * 异步按 contentId 解析当前曲目：
+     * - 索引未命中（或命中的旧条目文件已不存在）时，对缺失 contentId 的本地曲目做一轮补齐后重试
+     *   （文件移动/重扫后按内容哈希重新关联，即使 fileId 已变化）；
+     * - 网络盘/不可读条目：已有的 contentId 仍可返回（不因无法访问而丢失）；没有则返回 null。
+     */
+    async resolveTrackByContentId(contentId: string): Promise<CachedTrack | null> {
+        const wanted = normalizeContentId(contentId);
+        if (!wanted) return null;
+        let track = this.getTrackByContentId(wanted);
+        if (track && this.isTrackFileAccessible(track)) return track;
+        const hasUnhashedLocal = this.cache.tracks.some(t =>
+            !normalizeContentId(t.contentId) && !!t.filePath && !this.isNetworkPath(t.filePath)
+        );
+        if (hasUnhashedLocal) {
+            await this.backfillContentIds({concurrency: 2});
+        }
+        track = this.getTrackByContentId(wanted);
+        if (!track) return null;
+        return this.isTrackFileAccessible(track) ? track : null;
+    }
+
+    /**
+     * 增量补齐缺失的 contentId（去重、限流并发、失败容错；不删除原数据）。
+     * 网络盘（network://）与无路径条目跳过；不主动 saveCache（调用方需要时自行保存）。
+     */
+    async backfillContentIds(options: ContentIdBackfillOptions = {}): Promise<ContentIdBackfillResult> {
+        const concurrencyRaw = options.concurrency === undefined ? 2 : Math.floor(options.concurrency);
+        const concurrency = Math.min(8, Math.max(1, Number.isFinite(concurrencyRaw) ? concurrencyRaw : 2));
+        const limitRaw = options.limit === undefined ? Number.POSITIVE_INFINITY : Math.floor(options.limit);
+        const limit = limitRaw >= 0 ? limitRaw : Number.POSITIVE_INFINITY;
+
+        const allMissing = this.cache.tracks.filter(t => !normalizeContentId(t.contentId));
+        const skippedTracks = allMissing.filter(t => !t.filePath || this.isNetworkPath(t.filePath));
+        const localMissing = allMissing.filter(t => !!t.filePath && !this.isNetworkPath(t.filePath));
+        const batch = localMissing.slice(0, limit);
+
+        let processed = 0;
+        let computed = 0;
+        let failed = 0;
+        let cursor = 0;
+        const worker = async (): Promise<void> => {
+            while (cursor < batch.length) {
+                const track = batch[cursor++];
+                const contentId = await this.ensureContentId(track);
+                processed++;
+                if (contentId) computed++;
+                else failed++;
+                options.onProgress?.({
+                    total: batch.length,
+                    processed,
+                    computed,
+                    failed,
+                    skipped: skippedTracks.length
+                });
+            }
+        };
+        const workers = Array.from({length: Math.min(concurrency, batch.length)}, () => worker());
+        await Promise.all(workers);
+
+        const remaining = this.cache.tracks.filter(t =>
+            !normalizeContentId(t.contentId) && !!t.filePath && !this.isNetworkPath(t.filePath)
+        ).length;
+        return {
+            totalMissing: allMissing.length,
+            attempted: batch.length,
+            processed,
+            computed,
+            failed,
+            skipped: skippedTracks.length,
+            remaining
+        };
+    }
+
+    /**
+     * 触发后台补齐（低并发、不阻塞调用方；同一时刻只跑一轮，期间的再次触发合并到下一轮）。
+     * 有新计算时自动保存缓存。扫描/启动/添加后调用。
+     */
+    scheduleContentIdBackfill(): void {
+        if (this.backfillPromise) {
+            this.backfillQueued = true;
+            return;
+        }
+        this.backfillPromise = (async () => {
+            const result = await this.backfillContentIds({concurrency: 2});
+            if (result.computed > 0) {
+                try {
+                    await this.saveCache();
+                } catch {
+                    // saveCache 内部已记录日志；后台补齐失败不影响曲库使用
+                }
+            }
+        })().catch(error => {
+            console.warn('⚠️ 后台补齐 contentId 失败:', error);
+        }).finally(() => {
+            this.backfillPromise = null;
+            if (this.backfillQueued) {
+                this.backfillQueued = false;
+                this.scheduleContentIdBackfill();
+            }
+        });
+    }
+
     async loadCache(): Promise<void> {
         try {
             try {
@@ -141,6 +418,7 @@ export class LibraryCacheManager {
             const data = await fs.promises.readFile(this.cacheFilePath, 'utf8');
             const cacheData = JSON.parse(data);
             this.cache = this.validateCacheData(cacheData);
+            this.contentIdIndex = null;
             console.log(`✅ LibraryCacheManager: 加载缓存成功，共 ${this.cache.tracks.length} 首歌曲`);
         } catch (error) {
             console.error('❌ LibraryCacheManager: 加载缓存失败:', error);
@@ -296,11 +574,19 @@ export class LibraryCacheManager {
 
         const existingIndex = this.cache.tracks.findIndex(t => t.filePath === filePath);
         if (existingIndex !== -1) {
+            const previous = this.cache.tracks[existingIndex];
+            // 仅当文件身份未变（同路径/大小/mtime → 同 fileId）时沿用旧 contentId；
+            // mtime 或大小变化时不继承，交由后续补齐/按 contentId 解析时按内容重算，
+            // 避免文件内容已改却返回过期哈希。
+            if (previous.fileId === fileId && normalizeContentId(previous.contentId)) {
+                cacheTrack.contentId = normalizeContentId(previous.contentId) as string;
+            }
             this.cache.tracks[existingIndex] = cacheTrack;
         } else {
             this.cache.tracks.push(cacheTrack);
             console.log(`➕ LibraryCacheManager: 添加缓存文件 - ${trackData.title}`);
         }
+        this.contentIdIndex = null;
         return cacheTrack;
     }
 
@@ -317,6 +603,7 @@ export class LibraryCacheManager {
         const count = invalidTracks.length;
         const paths = new Set(invalidTracks.map(i => i.track.filePath));
         this.cache.tracks = this.cache.tracks.filter(t => !paths.has(t.filePath));
+        this.contentIdIndex = null;
         return count;
     }
 
@@ -327,6 +614,7 @@ export class LibraryCacheManager {
 
         const track = this.cache.tracks[index];
         this.cache.tracks.splice(index, 1);
+        this.contentIdIndex = null;
         console.log(`🗑️ LibraryCacheManager: 从音乐库删除歌曲 - ${track.title}`);
 
         this.addToIgnoreList(track.filePath);
@@ -368,6 +656,7 @@ export class LibraryCacheManager {
         const removed = this.cache.tracks.filter(t => this.parseDriveId(t.filePath) === driveId);
         const removedIds = new Set(removed.map(t => t.fileId));
         this.cache.tracks = this.cache.tracks.filter(t => this.parseDriveId(t.filePath) !== driveId);
+        this.contentIdIndex = null;
 
         if (removed.length > 0) {
             for (const playlist of this.cache.playlists || []) {
@@ -412,6 +701,7 @@ export class LibraryCacheManager {
             ignoredFiles: this.cache.ignoredFiles || [],
             statistics: {totalTracks: 0, totalSize: 0, totalPlaylists: 0, lastScanTime: 0, scanDuration: 0}
         };
+        this.contentIdIndex = null;
         return this.saveCache();
     }
 
@@ -424,6 +714,9 @@ export class LibraryCacheManager {
         if (idx === -1) return false;
         const track = this.cache.tracks[idx];
         Object.assign(track, updatedData);
+        // 元数据编辑会改写文件字节：内容哈希已失效，除非调用方显式传入新 contentId。
+        if (updatedData.contentId === undefined) delete track.contentId;
+        this.contentIdIndex = null;
         if (updatedData.lastModified !== undefined) {
             track.lastModified = this.isNetworkPath(filePath)
                 ? Math.floor(updatedData.lastModified / 1000) * 1000

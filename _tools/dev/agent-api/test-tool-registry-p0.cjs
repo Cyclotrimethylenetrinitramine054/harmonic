@@ -2,7 +2,7 @@
 
 /**
  * P0 核心契约测试（吸收 temp/p0-lead/test-core.cjs 的 83 断言 + W-B 的 auth-scope 断言，并补充边界）：
- * - ToolRegistry：28 工具、scope 列表/调用裁决（control 25 / admin 28）、admin-only 集合、写工具 schema（含 P1 新工具）；
+ * - ToolRegistry：29 工具、scope 列表/调用裁决（control 26 / admin 29）、admin-only 集合、写工具 schema（含 P1 新工具）；
  * - 幂等：同 (scope, tool, clientRequestId) 同参数重放/并发只执行一次、冲突、只读不缓存、TTL、错误重放；
  * - observer / beforeCall 钩子与异常隔离；
  * - AgentAuditLogger：脱敏、摘要、readRecent、损坏行、轮转、默认/夹取 limit；
@@ -103,12 +103,12 @@ function bearer(token, port = 39821) {
 (async () => {
     // =====================================================================
     await section('ToolRegistry scope & list', async () => {
-        eq(TOOL_DEFINITIONS.length, 28, 'tool count');
+        eq(TOOL_DEFINITIONS.length, 29, 'tool count');
         const registry = new ToolRegistry();
-        eq(registry.list().length, 28, 'list all 28');
-        eq(registry.list('admin').length, 28, 'admin sees 28');
+        eq(registry.list().length, 29, 'list all 29');
+        eq(registry.list('admin').length, 29, 'admin sees 29');
         const controlTools = registry.list('control');
-        eq(controlTools.length, 25, 'control sees 25');
+        eq(controlTools.length, 26, 'control sees 26');
         for (const adminOnly of ADMIN_ONLY) {
             ok(!controlTools.some(t => t.name === adminOnly), 'control list excludes ' + adminOnly);
         }
@@ -119,6 +119,7 @@ function bearer(token, port = 39821) {
         ok(TOOL_DEFINITIONS.some(t => t.name === 'job_cancel' && t.requiredScope === 'control'), 'job_cancel control');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_cancel_pending' && t.requiredScope === 'control'), 'cancel pending tool control');
         ok(TOOL_DEFINITIONS.some(t => t.name === 'playback_wait_for_change' && t.requiredScope === 'control'), 'wait for change tool control');
+        ok(TOOL_DEFINITIONS.some(t => t.name === 'library_similar_tracks' && t.requiredScope === 'control'), 'similar tool control');
         ok(registry.list().every(t => t.requiredScope === 'control' || t.requiredScope === 'admin'), 'internal list exposes requiredScope');
         eq(TOOL_DEFINITIONS.filter(t => t.requiredScope === 'admin').map(t => t.name).sort(), [...ADMIN_ONLY].sort(), 'admin-only definitions');
         eq(controlTools.map(t => t.name), TOOL_DEFINITIONS.filter(t => t.requiredScope === 'control').map(t => t.name), 'control list order');
@@ -162,6 +163,13 @@ function bearer(token, port = 39821) {
         eq(waitDef.inputSchema.properties.timeoutMs.maximum, 25000, 'timeoutMs max 25000');
         eq(Object.prototype.hasOwnProperty.call(waitDef.inputSchema.properties, 'clientRequestId'), false,
             'wait_for_change read tool has no clientRequestId');
+        const similarSchema = defMap.get('library_similar_tracks').inputSchema;
+        eq(similarSchema.required, ['seed'], 'similar seed required');
+        eq(similarSchema.properties.k.minimum, 1, 'similar k min 1');
+        eq(similarSchema.properties.k.maximum, 50, 'similar k max 50');
+        eq(similarSchema.properties.explain.type, 'boolean', 'similar explain boolean');
+        eq(similarSchema.properties.pool.type, 'array', 'similar pool array');
+        eq(defMap.get('library_similar_tracks').annotations.readOnlyHint, true, 'similar readOnly');
         for (const def of TOOL_DEFINITIONS) {
             const props = def.inputSchema.properties ?? {};
             if (def.annotations.readOnlyHint === true) {

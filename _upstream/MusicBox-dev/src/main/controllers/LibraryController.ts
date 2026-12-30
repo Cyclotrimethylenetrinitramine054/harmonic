@@ -59,6 +59,18 @@ export class LibraryController extends BaseController {
         this.audioEngineState = audioEngineState;
     }
 
+    /** 后台增量补齐 contentId（不阻塞扫描/添加/搜索热路径；测试 fake 没有该方法时静默跳过） */
+    private scheduleContentIdBackfill(): void {
+        const manager = this.libraryCacheManager as any;
+        if (manager && typeof manager.scheduleContentIdBackfill === 'function') {
+            try {
+                manager.scheduleContentIdBackfill();
+            } catch (error) {
+                console.warn('⚠️ 调度 contentId 后台补齐失败:', error);
+            }
+        }
+    }
+
     // ── 缓存 ──────────────────────────────────────────────
 
     @IpcHandle('library:loadCachedTracks')
@@ -454,6 +466,7 @@ export class LibraryController extends BaseController {
                 // 取消：已解析并入库的批次保留（已增量写内存），这里冲刷一次磁盘；不登记 scannedDirectory/统计
                 if (parsed > 0) {
                     await this.libraryCacheManager.saveCache();
+                    this.scheduleContentIdBackfill();
                 }
                 if (win) win.webContents.send('library:updated', allTracks);
                 return {
@@ -473,6 +486,7 @@ export class LibraryController extends BaseController {
                 this.libraryCacheManager.updateScanStatistics(scanStartTime, scanDuration);
                 reportProgress({phase: 'saving', processed, total: totalFiles, added, failed});
                 await this.libraryCacheManager.saveCache();
+                this.scheduleContentIdBackfill();
             }
 
             if (win) win.webContents.send('library:updated', allTracks);
@@ -576,6 +590,7 @@ export class LibraryController extends BaseController {
             const scanDuration = Date.now() - scanStartTime;
             this.libraryCacheManager.updateScanStatistics(scanStartTime, scanDuration);
             await this.libraryCacheManager.saveCache();
+            this.scheduleContentIdBackfill();
         }
 
         const allTracks = this.libraryCacheManager.getAllTracks();
@@ -685,6 +700,7 @@ export class LibraryController extends BaseController {
                     album: metadata.album, year: metadata.year, genre: metadata.genre
                 });
                 await this.libraryCacheManager.saveCache();
+                this.scheduleContentIdBackfill();
 
                 // 返回更新后的元数据
                 return {
@@ -843,6 +859,7 @@ export class LibraryController extends BaseController {
             const cacheTrack = {trackData, filePath: networkPath, stats};
             const addedTracks = this.libraryCacheManager.addTracks([cacheTrack]);
             await this.libraryCacheManager.saveCache();
+            this.scheduleContentIdBackfill();
             console.log(`✅ 单个文件扫描完成: ${trackData.title} - ${trackData.artist}`);
             const win = this.windowManager.getMainWindow();
             if (win) win.webContents.send('library:updated', [trackData]);
@@ -942,6 +959,7 @@ export class LibraryController extends BaseController {
             };
             const cacheTrack = this.libraryCacheManager.addTrack(trackData, audioFile.filePath, stats);
             await this.libraryCacheManager.saveCache();
+            this.scheduleContentIdBackfill();
             const win = this.windowManager.getMainWindow();
             if (win) win.webContents.send('library:updated', this.libraryCacheManager.getAllTracks());
             return {success: true, track: cacheTrack, isNew: true};

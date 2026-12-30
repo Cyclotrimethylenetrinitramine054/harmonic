@@ -26,7 +26,8 @@ import {LABEL_MOODS, LABEL_STYLES} from '../services/labels/LabelOverrideService
 import {readMusicFolderRoots} from '../services/analysis/MusicFolderRoots';
 import type {CachedTrack, Playlist} from '../services/library/LibraryCacheManager';
 import type {AnalysisStatus} from '../services/analysis/AnalysisRunner';
-import type {RadioTrack} from '../services/radio/SimilarityService';
+import {normalizeContentId} from '../services/library/contentId';
+import type {RadioScoreBreakdown, RadioTrack} from '../services/radio/SimilarityService';
 
 /**
  * 与 LibraryController.AUDIO_EXTENSIONS 保持一致（该常量未导出；改动需同步）。
@@ -49,6 +50,8 @@ const MAX_OFFSET = 1_000_000_000;
 const MAX_ADD_TRACKS = 500;
 /** 同步等待上限（毫秒）：超过后以运行中 job 快照返回（默认 10 分钟）。 */
 const MAX_WAIT_MS = 600_000;
+const DEFAULT_SIMILAR_K = 10;
+const MAX_SIMILAR_K = 50;
 
 type AnalysisReason =
     | 'disabled'
@@ -57,9 +60,10 @@ type AnalysisReason =
     | 'environment_not_ready'
     | 'outside_registered_folders';
 
-/** 钉死的 7 字段曲目摘要（§3.1） */
+/** 曲目摘要：原 7 字段（§3.1）+ 可选稳定内容 ID 字段（null = 尚未计算/无） */
 interface TrackSummary {
     fileId: string;
+    contentId: string | null;
     filePath: string;
     fileName: string;
     title: string;
@@ -81,6 +85,7 @@ interface SearchTrackTags {
 
 interface SearchItem {
     fileId: string;
+    contentId: string | null;
     filePath: string;
     fileName: string;
     title: string;
@@ -98,6 +103,32 @@ interface SearchTracksResult {
     offset: number;
     limit: number;
     items: SearchItem[];
+}
+
+interface SimilarTrackItem {
+    fileId: string;
+    contentId: string | null;
+    filePath: string;
+    fileName: string;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number;
+    score: number;
+    tags: SearchTrackTags;
+    breakdown?: RadioScoreBreakdown;
+}
+
+interface SimilarSeed extends TrackSummary {
+    analyzed: boolean;
+}
+
+interface SimilarTracksResult {
+    seed: SimilarSeed;
+    results: SimilarTrackItem[];
+    /** 种子未分析或电台数据不可用时的空结果原因（与 radio 的“不报错+原因”行为一致） */
+    reason?: 'RADIO_DATA_UNAVAILABLE' | 'SEED_NOT_ANALYZED';
+    hint?: string;
 }
 
 interface FolderEntry {
@@ -240,6 +271,7 @@ function toTrackSummary(track: CachedTrack): TrackSummary {
     const filePath = String(track.filePath ?? '');
     return {
         fileId: String(track.fileId ?? ''),
+        contentId: toTrackContentId(track),
         filePath,
         fileName: typeof track.fileName === 'string' && track.fileName ? track.fileName : path.basename(filePath),
         title: track.title ?? '',
@@ -260,9 +292,28 @@ function toPlaybackTrack(track: CachedTrack): PlaybackTrack {
         album: track.album ?? '',
         duration: typeof track.duration === 'number' && Number.isFinite(track.duration) ? track.duration : 0
     };
+    const contentId = toTrackContentId(track);
+    if (contentId) result.contentId = contentId;
     if (track.year !== undefined) result.year = track.year;
     if (track.genre !== undefined) result.genre = track.genre;
     return result;
+}
+
+function toTrackContentId(track: CachedTrack): string | null {
+    return normalizeContentId(track.contentId);
+}
+
+function toSearchTags(tags: RadioTrack): SearchTrackTags {
+    return {
+        style: tags.style,
+        mood: tags.mood,
+        tempo: tags.tempo,
+        keyIndex: tags.keyIndex,
+        keyName: tags.keyName,
+        keyMode: tags.keyMode,
+        valence: tags.valence,
+        arousal: tags.arousal
+    };
 }
 
 function readOptionalString(args: Record<string, unknown>, field: string): string | undefined {
@@ -356,6 +407,7 @@ export class AgentLibraryService {
     registerTools(registry: ToolRegistry): void {
         registry.register('library_get_folders', () => this.toolGetFolders());
         registry.register('library_search_tracks', (args) => this.toolSearchTracks(args));
+        registry.register('library_similar_tracks', (args) => this.toolSimilarTracks(args));
         registry.register('library_list_playlists', () => this.toolListPlaylists());
         registry.register('library_get_playlist', (args) => this.toolGetPlaylist(args));
         registry.register('library_add_tracks', (args) => this.toolAddTracks(args));
@@ -700,6 +752,7 @@ export class AgentLibraryService {
         const filePath = String(track.filePath ?? '');
         return {
             fileId: String(track.fileId ?? ''),
+            contentId: toTrackContentId(track),
             filePath,
             fileName: typeof track.fileName === 'string' && track.fileName ? track.fileName : path.basename(filePath),
             title: track.title ?? '',
@@ -709,19 +762,163 @@ export class AgentLibraryService {
             genre: genreToString(track.genre),
             year: track.year ?? null,
             analyzed: tags !== null,
-            tags: tags
-                ? {
-                    style: tags.style,
-                    mood: tags.mood,
-                    tempo: tags.tempo,
-                    keyIndex: tags.keyIndex,
-                    keyName: tags.keyName,
-                    keyMode: tags.keyMode,
-                    valence: tags.valence,
-                    arousal: tags.arousal
-                }
-                : null
+            tags: tags ? toSearchTags(tags) : null
         };
+    }
+
+    // ── 工具：只读相似推荐 ──────────────────────────────────
+
+    /**
+     * library_similar_tracks：复用 SimilarityService.similar()（与电台同一打分口径）。
+     * - seed：fileId / contentId / filePath（路径归一化：/→\、忽略大小写）；
+     * - pool：可选候选池（同样是曲目引用）；无效引用明确报 TRACK_NOT_FOUND，
+     *   池内未分析/不在分析快照的曲目被忽略（与电台只对已分析曲目重排一致）；
+     * - 结果只保留当前曲库内曲目，tags 为叠加 labelOverrides 后的有效标签；
+     * - seed 未分析或电台数据不可用：不报错，返回空 results + reason/hint（与 radio 行为一致）。
+     */
+    private async toolSimilarTracks(args: Record<string, unknown>): Promise<SimilarTracksResult> {
+        await this.ensureReady();
+        const seedRef = readRequiredString(args, 'seed');
+        const kRaw = readOptionalInteger(args, 'k');
+        const k = kRaw === undefined ? DEFAULT_SIMILAR_K : kRaw;
+        if (k < 1 || k > MAX_SIMILAR_K) {
+            throw new ToolError('INVALID_ARGUMENT', `k 必须在 1..${MAX_SIMILAR_K} 之间`, {
+                field: 'k',
+                min: 1,
+                max: MAX_SIMILAR_K
+            });
+        }
+        const explain = readOptionalBoolean(args, 'explain') === true;
+
+        let poolRefs: string[] | undefined;
+        if (args.pool !== undefined && args.pool !== null) {
+            if (!Array.isArray(args.pool) || args.pool.length === 0) {
+                throw new ToolError('INVALID_ARGUMENT', 'pool 必须是非空字符串数组', {field: 'pool'});
+            }
+            for (let index = 0; index < args.pool.length; index++) {
+                const entry = args.pool[index];
+                if (typeof entry !== 'string' || entry.trim().length === 0) {
+                    throw new ToolError('INVALID_ARGUMENT', `pool[${index}] 必须是非空字符串`, {index});
+                }
+            }
+            poolRefs = args.pool as string[];
+        }
+
+        const byId = this.buildTrackById();
+        const byPath = this.buildTrackByPath();
+        const contentCache = new Map<string, CachedTrack | null>();
+
+        const seedTrack = await this.resolveExplicitTrackRef(seedRef, byId, byPath, contentCache);
+        if (!seedTrack) {
+            throw new ToolError('TRACK_NOT_FOUND', '种子曲目引用无法解析', {unresolved: [seedRef]});
+        }
+
+        const status = this.deps.similarity.status;
+        const seedInfo = this.deps.similarity.info(seedTrack.filePath);
+
+        // 面向 Agent 的 contentId 获取路径之一：对已分析 seed 单曲惰性补齐（失败不报错）
+        let seedContentId = toTrackContentId(seedTrack);
+        if (status.ready && seedInfo && !seedContentId) {
+            const manager = this.deps.libraryCacheManager as any;
+            if (manager && typeof manager.ensureContentId === 'function') {
+                try {
+                    seedContentId = normalizeContentId(await manager.ensureContentId(seedTrack));
+                } catch {
+                    seedContentId = null;
+                }
+            }
+        }
+        const seed: SimilarSeed = {
+            ...toTrackSummary(seedTrack),
+            contentId: seedContentId,
+            analyzed: seedInfo !== null
+        };
+
+        if (!status.ready) {
+            return {
+                seed,
+                results: [],
+                reason: 'RADIO_DATA_UNAVAILABLE',
+                hint: '电台分析数据不可用（尚未生成或加载 radio.json/vectors.f32），请先完成音频分析'
+            };
+        }
+        if (!seedInfo) {
+            return {
+                seed,
+                results: [],
+                reason: 'SEED_NOT_ANALYZED',
+                hint: '种子曲目尚未分析（不在电台分析快照中），无法计算相似度；请先完成分析'
+            };
+        }
+
+        let poolPaths: string[] | undefined;
+        if (poolRefs) {
+            const unresolved: string[] = [];
+            const seenPaths = new Set<string>();
+            poolPaths = [];
+            for (const ref of poolRefs) {
+                const track = await this.resolveExplicitTrackRef(ref, byId, byPath, contentCache);
+                if (!track) {
+                    unresolved.push(ref);
+                    continue;
+                }
+                const key = normalizePath(track.filePath);
+                if (seenPaths.has(key)) continue;
+                seenPaths.add(key);
+                poolPaths.push(track.filePath);
+            }
+            if (unresolved.length > 0) {
+                throw new ToolError('TRACK_NOT_FOUND', `pool 中有 ${unresolved.length} 个曲目引用无法解析`, {
+                    field: 'pool',
+                    unresolved
+                });
+            }
+        }
+
+        const libraryByPath = new Map<string, CachedTrack>();
+        for (const track of this.deps.libraryCacheManager.getAllTracks()) {
+            const trackPath = typeof track.filePath === 'string' ? track.filePath : '';
+            if (!trackPath) continue;
+            const key = normalizePath(trackPath);
+            if (!libraryByPath.has(key)) libraryByPath.set(key, track);
+        }
+
+        // 先取足候选（可能有些分析快照曲目不在曲库），再过滤曲库并截断到 k
+        const totalCount = this.deps.similarity.status.count;
+        const fetchLimit = Math.max(k, totalCount || k);
+        const picks = this.deps.similarity.similar(
+            seedTrack.filePath,
+            fetchLimit,
+            poolPaths ? {pool: poolPaths} : {}
+        );
+
+        const results: SimilarTrackItem[] = [];
+        for (const pick of picks) {
+            if (results.length >= k) break;
+            const track = libraryByPath.get(normalizePath(pick.path));
+            if (!track) continue;
+            if (track.fileId === seedTrack.fileId) continue;
+            const item: SimilarTrackItem = {
+                fileId: String(track.fileId ?? ''),
+                contentId: toTrackContentId(track),
+                filePath: String(track.filePath ?? ''),
+                fileName: typeof track.fileName === 'string' && track.fileName
+                    ? track.fileName
+                    : path.basename(String(track.filePath ?? '')),
+                title: track.title ?? '',
+                artist: track.artist ?? '',
+                album: track.album ?? '',
+                duration: typeof track.duration === 'number' && Number.isFinite(track.duration) ? track.duration : 0,
+                score: pick.score,
+                tags: toSearchTags(pick.track)
+            };
+            if (explain) {
+                const breakdown = this.deps.similarity.scoreBreakdown(seedTrack.filePath, track.filePath);
+                if (breakdown) item.breakdown = breakdown;
+            }
+            results.push(item);
+        }
+        return {seed, results};
     }
 
     // ── 工具：歌单 ──────────────────────────────────────────
@@ -818,6 +1015,60 @@ export class AgentLibraryService {
         return byId;
     }
 
+    private buildTrackByPath(): Map<string, CachedTrack> {
+        const byPath = new Map<string, CachedTrack>();
+        for (const track of this.deps.libraryCacheManager.getAllTracks()) {
+            if (typeof track.filePath !== 'string' || !track.filePath) continue;
+            const key = normalizePath(track.filePath);
+            if (!byPath.has(key)) byPath.set(key, track);
+        }
+        return byPath;
+    }
+
+    /**
+     * 解析单个曲目引用（统一入口）：fileId 精确 → filePath 归一化 → contentId。
+     * contentId 形如 `sha256:<64 hex>`：优先交给 LibraryCacheManager.resolveTrackByContentId
+     * （支持缺失项补齐 + 文件移动/重扫后的内容重关联）；fake/旧 manager 没有该方法时退化为按字段精确匹配。
+     */
+    private async resolveExplicitTrackRef(
+        ref: string,
+        byId: Map<string, CachedTrack>,
+        byPath: Map<string, CachedTrack>,
+        contentCache: Map<string, CachedTrack | null>
+    ): Promise<CachedTrack | undefined> {
+        const direct = byId.get(ref) ?? byPath.get(normalizePath(ref));
+        if (direct) return direct;
+        const contentId = normalizeContentId(ref);
+        if (!contentId) return undefined;
+        if (contentCache.has(contentId)) return contentCache.get(contentId) ?? undefined;
+        let found: CachedTrack | undefined;
+        const manager = this.deps.libraryCacheManager as any;
+        if (manager && typeof manager.resolveTrackByContentId === 'function') {
+            try {
+                found = (await manager.resolveTrackByContentId(contentId)) ?? undefined;
+            } catch {
+                found = undefined;
+            }
+        }
+        if (!found) {
+            found = this.deps.libraryCacheManager.getAllTracks().find(
+                (track) => normalizeContentId(track.contentId) === contentId
+            );
+        }
+        contentCache.set(contentId, found ?? null);
+        return found;
+    }
+
+    /** 公开的曲目引用解析（fileId / contentId / filePath）；供队列类工具按 contentId 找曲库曲目。 */
+    async resolveTrackReference(ref: string): Promise<CachedTrack | null> {
+        await this.ensureReady();
+        if (typeof ref !== 'string' || ref.trim().length === 0) return null;
+        const byId = this.buildTrackById();
+        const byPath = this.buildTrackByPath();
+        const track = await this.resolveExplicitTrackRef(ref, byId, byPath, new Map());
+        return track ?? null;
+    }
+
     private getPlaylistPayload(playlist: Playlist): GetPlaylistResult {
         const byId = this.buildTrackById();
         const tracks: TrackSummary[] = [];
@@ -869,7 +1120,7 @@ export class AgentLibraryService {
         return {tracks, missingTrackIds};
     }
 
-    private resolveExplicitTracks(rawTracks: unknown): PlaylistPlayResolved {
+    private async resolveExplicitTracks(rawTracks: unknown): Promise<PlaylistPlayResolved> {
         if (!Array.isArray(rawTracks)) {
             throw new ToolError('INVALID_ARGUMENT', 'tracks 必须是字符串数组');
         }
@@ -877,12 +1128,8 @@ export class AgentLibraryService {
             throw new ToolError('QUEUE_EMPTY', '曲目列表为空');
         }
         const byId = this.buildTrackById();
-        const byPath = new Map<string, CachedTrack>();
-        for (const track of this.deps.libraryCacheManager.getAllTracks()) {
-            if (typeof track.filePath !== 'string' || !track.filePath) continue;
-            const key = normalizePath(track.filePath);
-            if (!byPath.has(key)) byPath.set(key, track);
-        }
+        const byPath = this.buildTrackByPath();
+        const contentCache = new Map<string, CachedTrack | null>();
         const resolved: CachedTrack[] = [];
         const unresolved: string[] = [];
         for (let index = 0; index < rawTracks.length; index++) {
@@ -890,7 +1137,7 @@ export class AgentLibraryService {
             if (typeof ref !== 'string' || ref.trim().length === 0) {
                 throw new ToolError('INVALID_ARGUMENT', `tracks[${index}] 必须是非空字符串`, {index});
             }
-            const track = byId.get(ref) ?? byPath.get(normalizePath(ref));
+            const track = await this.resolveExplicitTrackRef(ref, byId, byPath, contentCache);
             if (track) resolved.push(track);
             else unresolved.push(ref);
         }

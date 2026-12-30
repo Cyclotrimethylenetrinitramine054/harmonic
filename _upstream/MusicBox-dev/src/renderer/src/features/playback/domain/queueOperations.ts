@@ -8,7 +8,7 @@
 
 import type {Track} from '@api/types/track';
 
-type TrackWithExtras = Track & {path?: unknown; fileId?: unknown};
+type TrackWithExtras = Track & {path?: unknown; fileId?: unknown; contentId?: unknown};
 
 /** 与 MusicBoxAPI.normalizeRadioPath 相同：忽略分隔符方向与大小写 */
 export function normalizeQueuePath(filePath: string): string {
@@ -25,7 +25,8 @@ export function getQueueTrackPath(track: Track | null | undefined): string {
 }
 
 /**
- * 在队列中按「曲目引用字符串」查找下标：fileId 精确优先，其次 normalize(filePath) 精确匹配。
+ * 在队列中按「曲目引用字符串」查找下标：fileId 精确优先，其次 contentId（sha256 内容哈希），
+ * 最后 normalize(filePath) 精确匹配。
  * 找不到返回 -1。
  */
 export function findQueueIndexByReference(playlist: Track[], target: string): number {
@@ -35,6 +36,16 @@ export function findQueueIndexByReference(playlist: Track[], target: string): nu
         const raw = playlist[index] as TrackWithExtras | null | undefined;
         if (raw && typeof raw.fileId === 'string' && raw.fileId === target) {
             return index;
+        }
+    }
+
+    const targetContent = target.trim().toLowerCase();
+    if (targetContent) {
+        for (let index = 0; index < playlist.length; index += 1) {
+            const raw = playlist[index] as TrackWithExtras | null | undefined;
+            if (raw && typeof raw.contentId === 'string' && raw.contentId.trim().toLowerCase() === targetContent) {
+                return index;
+            }
         }
     }
 
@@ -50,11 +61,11 @@ export function findQueueIndexByReference(playlist: Track[], target: string): nu
 
 /**
  * 在队列中查找「已存在的同一首曲目」：传入曲目有 fileId 时先按 fileId 精确匹配，
- * 再按 normalize(filePath) 匹配。找不到返回 -1。
+ * 再按 contentId 匹配，最后按 normalize(filePath) 匹配。找不到返回 -1。
  */
 export function findQueueIndexByTrack(
     playlist: Track[],
-    track: {fileId?: unknown; filePath?: unknown; path?: unknown}
+    track: {fileId?: unknown; contentId?: unknown; filePath?: unknown; path?: unknown}
 ): number {
     if (!Array.isArray(playlist) || !track || typeof track !== 'object') return -1;
 
@@ -62,6 +73,16 @@ export function findQueueIndexByTrack(
         for (let index = 0; index < playlist.length; index += 1) {
             const raw = playlist[index] as TrackWithExtras | null | undefined;
             if (raw && typeof raw.fileId === 'string' && raw.fileId === track.fileId) {
+                return index;
+            }
+        }
+    }
+
+    if (typeof track.contentId === 'string' && track.contentId) {
+        const wantedContentId = track.contentId.trim().toLowerCase();
+        for (let index = 0; index < playlist.length; index += 1) {
+            const raw = playlist[index] as TrackWithExtras | null | undefined;
+            if (raw && typeof raw.contentId === 'string' && raw.contentId.trim().toLowerCase() === wantedContentId) {
                 return index;
             }
         }
