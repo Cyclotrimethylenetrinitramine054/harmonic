@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * 假工具实现（P0：24 个工具 = 原 19 + 5 个播放队列/操作查询工具）。
- * 给 ToolRegistry 注册全部 24 个工具的假 handler，返回固定假数据或按参数触发业务错误；
+ * 假工具实现（P1：26 个工具 = 原 19 + 5 个播放队列/操作查询工具 + 2 个 job_status/job_cancel）。
+ * 给 ToolRegistry 注册全部 26 个工具的假 handler，返回固定假数据或按参数触发业务错误；
  * 供 test-protocol.cjs、test-mcp-client.mjs、test-dsh-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
  */
 
@@ -30,7 +30,9 @@ const EXPECTED_TOOL_NAMES = [
     'playback_insert_next',
     'playback_jump_to',
     'playback_remove_from_queue',
-    'playback_get_operation'
+    'playback_get_operation',
+    'job_status',
+    'job_cancel'
 ];
 
 const ADMIN_ONLY_TOOL_NAMES = ['library_add_tracks', 'library_add_folder', 'analysis_run'];
@@ -100,7 +102,29 @@ function buildFakeHandlers(ToolError) {
         playback_insert_next: args => ({inserted: args.track ? 1 : (args.tracks?.length ?? 0), echo: args}),
         playback_jump_to: args => ({isPlaying: true, echo: args}),
         playback_remove_from_queue: args => ({isPlaying: false, echo: args}),
-        playback_get_operation: args => ({operationId: args.operationId, status: 'completed', method: 'playback.playPlaylist', echo: args})
+        playback_get_operation: args => ({operationId: args.operationId, status: 'completed', method: 'playback.playPlaylist', echo: args}),
+        job_status: args => ({
+            jobId: args.jobId,
+            tool: 'library_add_folder',
+            status: 'completed',
+            phase: 'completed',
+            progress: {processed: 1, total: 1, added: 1, existing: 0, failed: 0},
+            startedAt: '2026-01-01T00:00:00.000Z',
+            finishedAt: '2026-01-01T00:00:01.000Z',
+            cancelRequested: false,
+            echo: args
+        }),
+        job_cancel: args => ({
+            jobId: args.jobId,
+            tool: 'library_add_folder',
+            status: 'canceling',
+            phase: 'scanning',
+            progress: {processed: 0, total: 2, added: 0, existing: 0, failed: 0},
+            startedAt: '2026-01-01T00:00:00.000Z',
+            cancelRequested: true,
+            cancelNote: '已请求取消：当前批次结束后停止',
+            echo: args
+        })
     };
 }
 

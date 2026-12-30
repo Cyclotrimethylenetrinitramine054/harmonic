@@ -4,7 +4,7 @@
  * 一键运行 Agent API 全部可复现测试：
  *   1. 用 Node 22 + app 内 TypeScript 编译主进程到 temp/agent-api-p0-wd/build
  *   2. 顺序执行 test-settings-store / test-tool-registry-p0 / test-protocol / test-controller /
- *      test-library / test-mcp-client /（可选）test-dsh-client
+ *      test-library / test-jobs / test-mcp-client /（可选）test-dsh-client
  *   3. 汇总各步骤 exit code；任何必需步骤失败则整体 exit 1
  *
  * 运行：node _tools/dev/agent-api/run-tests.cjs
@@ -99,7 +99,7 @@ function runStep(label, command, args, options = {}) {
     runStep('test-settings-store（配置/令牌/发现文件，隔离目录）',
         nodeExe, [path.join(__dirname, 'test-settings-store.cjs')]);
 
-    runStep('test-tool-registry-p0（24 工具/scope/幂等/observer+审计/配置v2/双令牌鉴权）',
+    runStep('test-tool-registry-p0（26 工具/scope/幂等/observer+审计/配置v2/双令牌鉴权）',
         nodeExe, [path.join(__dirname, 'test-tool-registry-p0.cjs')]);
 
     runStep('test-protocol（MCP/REST/鉴权/边界，假 executor）',
@@ -111,12 +111,15 @@ function runStep(label, command, args, options = {}) {
     runStep('test-library（AgentLibraryService 隔离 fixture + 10k 基准）',
         nodeExe, [path.join(__dirname, 'test-library.cjs')]);
 
+    runStep('test-jobs（C1 长任务作业化：job 生命周期/取消/wait/waitMs/TTL/上限/analysis 包装/真实扫描封装）',
+        nodeExe, [path.join(__dirname, 'test-jobs.cjs')]);
+
     const sdkEntry = path.join(RENDERER_SDK_DIR, 'dist', 'esm', 'client', 'index.js');
     if (!fs.existsSync(sdkEntry)) {
         results.push({label: 'test-mcp-client（真实 @modelcontextprotocol/sdk 1.32.2）', status: 'FAIL', exitCode: 2, elapsedMs: 0});
         console.error(`\n缺少 renderer 的 @modelcontextprotocol/sdk：${sdkEntry}`);
     } else {
-        runStep('test-mcp-client（真实 @modelcontextprotocol/sdk 1.32.2：admin 24/control 21→callTool→DELETE）',
+        runStep('test-mcp-client（真实 @modelcontextprotocol/sdk 1.32.2：admin 26/control 23→callTool→DELETE）',
             nodeExe, [path.join(__dirname, 'test-mcp-client.mjs')]);
     }
 
@@ -131,7 +134,7 @@ function runStep(label, command, args, options = {}) {
         console.log(`\n[SKIP] test-dsh-client：未找到 DSH Electron（${dshExe}）；可用 DSH_ELECTRON_EXE 指定或 AGENT_API_SKIP_DSH=1 跳过`);
         results.push({label: 'test-dsh-client（DSH @modelcontextprotocol/client 2.2.0，可选）', status: 'SKIP', exitCode: 0, elapsedMs: 0});
     } else {
-        runStep('test-dsh-client（DSH @modelcontextprotocol/client 2.2.0：2026-07-28 探测→legacy 回退，admin 24/control 21）',
+        runStep('test-dsh-client（DSH @modelcontextprotocol/client 2.2.0：2026-07-28 探测→legacy 回退，admin 26/control 23）',
             dshExe, [path.join(__dirname, 'test-dsh-client.mjs')], {
                 env: {ELECTRON_RUN_AS_NODE: '1', DSH_MCP_CLIENT_ENTRY: dshEntry},
                 allowSkipCode: 2

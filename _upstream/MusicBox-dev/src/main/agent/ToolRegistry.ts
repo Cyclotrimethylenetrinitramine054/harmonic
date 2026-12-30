@@ -140,6 +140,26 @@ const WRITE_NO_ARGS: JsonSchema = {
     additionalProperties: false
 };
 
+/** 长任务入口工具（library_add_tracks / library_add_folder / analysis_run）共用的作业等待参数。 */
+const JOB_WAIT_SCHEMA_PROPERTIES: Record<string, JsonSchema> = {
+    wait: {
+        type: 'boolean',
+        description:
+            'Wait for the job to finish before returning (default true). true keeps the legacy result shape ' +
+            '(with an extra jobId) for add tools; for analysis_run it waits only for the run to be started. ' +
+            'false returns immediately with a job snapshot {jobId, status:"queued", phase, progress, ...}.'
+    },
+    waitMs: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 600000,
+        description:
+            'Optional synchronous wait cap in milliseconds (0..600000). If the job is still running when it expires, ' +
+            'returns the running job snapshot instead of a timeout error. For analysis_run, supplying waitMs waits ' +
+            'up to waitMs for the whole analysis pipeline to finish.'
+    }
+};
+
 const PLAYBACK_TRACK_REF_DESC =
     'Curve reference: fileId (preferred stable id) or filePath (exact or normalized: backslashes + case-insensitive).';
 
@@ -156,7 +176,7 @@ function objectSchema(
 }
 
 /**
- * 全部对外工具定义（24 个；依赖关系：24 = 19 + 5 个 P0 新增工具）。
+ * 全部对外工具定义（26 个；19 个基线 + 5 个 P0 播放/操作工具 + 2 个 P1 长任务工具 job_status/job_cancel）。
  * 修改名称/参数 schema 必须同步：
  * - RestRouter 的路由映射（若路由依赖参数名）
  * - docs/34-Agent接口使用说明.md
@@ -238,7 +258,9 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
         description:
             'Add local audio files to the library by absolute path (existing paths are reported, not duplicated). ' +
             'Optionally triggers one incremental analysis run when analyze is true (default) and the analysis environment is ready. ' +
-            'Files outside registered library folders are added but cannot be analyzed until their folder is registered.',
+            'Files outside registered library folders are added but cannot be analyzed until their folder is registered. ' +
+            'Runs as an in-memory job: returns the legacy result plus jobId by default (wait=true); ' +
+            'wait=false returns a job snapshot immediately; waitMs caps the synchronous wait.',
         inputSchema: objectSchema({
             paths: {
                 type: 'array',
@@ -248,6 +270,7 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
                 description: 'Absolute local file paths.'
             },
             analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'},
+            ...JOB_WAIT_SCHEMA_PROPERTIES,
             clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['paths']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
@@ -256,11 +279,14 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
         name: 'library_add_folder',
         description:
             'Recursively scan a local folder and add its audio files to the library. By default also registers it as a ' +
-            'music library root folder (needed for analysis) and triggers incremental analysis when files are added.',
+            'music library root folder (needed for analysis) and triggers incremental analysis when files are added. ' +
+            'Runs as an in-memory job: returns the legacy result plus jobId by default (wait=true); wait=false returns ' +
+            'a job snapshot immediately; waitMs caps the synchronous wait. Cancellation stops after the current batch.',
         inputSchema: objectSchema({
             path: {type: 'string', minLength: 1, description: 'Absolute local directory path.'},
             register: {type: 'boolean', description: 'Register as a music library root folder (default true).'},
             analyze: {type: 'boolean', description: 'Trigger incremental analysis after adding (default true).'},
+            ...JOB_WAIT_SCHEMA_PROPERTIES,
             clientRequestId: CLIENT_REQUEST_ID_SCHEMA
         }, ['path']),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
@@ -273,8 +299,15 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
     },
     {
         name: 'analysis_run',
-        description: 'Start an incremental library analysis run (never installs the analysis environment).',
-        inputSchema: WRITE_NO_ARGS,
+        description:
+            'Start an incremental library analysis run (never installs the analysis environment). Tracked as an in-memory ' +
+            'job: default wait=true returns {started, status, jobId} as soon as the run start is attempted and the job ' +
+            'continues in the background (poll job_status for completion); wait=false returns a job snapshot immediately; ' +
+            'waitMs waits up to that many ms for the whole analysis to finish.',
+        inputSchema: objectSchema({
+            ...JOB_WAIT_SCHEMA_PROPERTIES,
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }),
         annotations: {readOnlyHint: false, destructiveHint: false, openWorldHint: false}
     },
     {
@@ -492,6 +525,30 @@ const BASE_TOOL_DEFINITIONS: ReadonlyArray<Omit<ToolDefinition, 'requiredScope'>
             operationId: {type: 'string', minLength: 1, maxLength: 128}
         }, ['operationId']),
         annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'job_status',
+        description:
+            'Get the status/phase/progress counters, result or error of an in-memory job created by library_add_tracks, ' +
+            'library_add_folder or analysis_run. Jobs are lost on app restart and expire after about 1 hour (max 100 ' +
+            'entries). Read-only.',
+        inputSchema: objectSchema({
+            jobId: {type: 'string', minLength: 1, maxLength: 128, description: 'Job id returned by a long-running tool call.'}
+        }, ['jobId']),
+        annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false}
+    },
+    {
+        name: 'job_cancel',
+        description:
+            'Request cancellation of a job by jobId. Cancellable jobs stop after the current batch/item and finish as ' +
+            '"canceled" (queued jobs cancel immediately). analysis_run cannot be interrupted: cancelRequested=true and ' +
+            'status="canceling" are reported until the current analysis run ends, then the job becomes "canceled". ' +
+            'Completed/failed/canceled/unknown jobs are returned unchanged / NOT_FOUND; repeated calls are idempotent.',
+        inputSchema: objectSchema({
+            jobId: {type: 'string', minLength: 1, maxLength: 128, description: 'Job id to cancel.'},
+            clientRequestId: CLIENT_REQUEST_ID_SCHEMA
+        }, ['jobId']),
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false}
     }
 ] as const;
 

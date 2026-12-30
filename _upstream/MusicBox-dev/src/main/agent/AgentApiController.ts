@@ -16,6 +16,7 @@ import {AgentApiServer} from './AgentApiServer';
 import {AgentAuditLogger} from './AgentAuditLogger';
 import {AgentBridge} from './AgentBridge';
 import {AgentDiscovery} from './AgentDiscovery';
+import {AgentJobService} from './AgentJobService';
 import {AgentLibraryService} from './AgentLibraryService';
 import {AGENT_API_DEFAULT_PORT, AgentSettingsStore} from './AgentSettingsStore';
 import {ToolError, ToolRegistry, type ToolCallBeforeInfo} from './ToolRegistry';
@@ -111,6 +112,7 @@ export class AgentApiController extends BaseController {
     private readonly store: AgentSettingsStore;
     private readonly discovery: AgentDiscovery;
     private readonly auditLogger: AgentAuditLogger;
+    private readonly jobService: AgentJobService;
     private readonly registry: ToolRegistry;
     private readonly libraryService: AgentLibraryService;
     private readonly bridge: AgentBridge;
@@ -133,13 +135,15 @@ export class AgentApiController extends BaseController {
             observer: (event) => this.auditLogger.recordCall(event),
             beforeCall: (info) => this.beforeToolCall(info)
         });
+        this.jobService = new AgentJobService();
         this.libraryService = new AgentLibraryService({
             libraryCacheManager: options.libraryCacheManager,
             similarity: options.similarity,
             libraryController: options.libraryController,
             settingsController: options.settingsController,
             analysisController: options.analysisController,
-            userDataDir: options.userDataDir
+            userDataDir: options.userDataDir,
+            jobService: this.jobService
         });
         this.bridge = new AgentBridge(options.windowManager);
         this.registerOwnTools();

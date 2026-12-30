@@ -9,6 +9,7 @@ import type {SimilarityService} from '../services/radio/SimilarityService';
 import type {LibraryController} from '../controllers/LibraryController';
 import type {SettingsController} from '../controllers/SettingsController';
 import type {AnalysisController} from '../controllers/AnalysisController';
+import type {AgentJobService} from './AgentJobService';
 
 /** 令牌权限级别：control = 查询 + 播放控制；admin = 全部（含添加曲目/目录、触发分析）。 */
 export type AgentTokenScope = 'control' | 'admin';
@@ -59,6 +60,59 @@ export interface AgentLibraryServiceDeps {
     analysisController: AnalysisController;
     /** 主进程 userData 目录（`<userData>/music-folders-settings.json` 所在目录） */
     userDataDir: string;
+    /** 可选：外部注入的作业表（AgentApiController 共享；缺省由 AgentLibraryService 自建） */
+    jobService?: AgentJobService;
+    /** 可选：analysis 作业轮询 AnalysisController.status 的间隔（毫秒，默认 100；测试可调小） */
+    analysisPollIntervalMs?: number;
+}
+
+/** 长任务（C1）状态：queued → running → completed/failed/canceled；取消请求尚未生效时为 canceling。 */
+export type AgentJobStatus = 'queued' | 'running' | 'canceling' | 'completed' | 'failed' | 'canceled';
+
+/** 长任务进度计数（添加类任务按文件/item 统计；analysis 任务额外给出分析统计，processed 暂不逐首跟踪）。 */
+export interface AgentJobProgress {
+    processed: number;
+    total: number;
+    added: number;
+    existing: number;
+    failed: number;
+    skipped?: number | null;
+    discovered?: number | null;
+    pending?: number | null;
+}
+
+/** 长任务失败/拒绝的结构化错误（写入 job 快照，供 job_status 查询）。 */
+export interface AgentJobError {
+    code: string;
+    message: string;
+    details?: unknown;
+}
+
+/** job_status / job_cancel 以及 wait:false / waitMs 超时返回的任务快照。 */
+export interface AgentJobSnapshot {
+    jobId: string;
+    tool: string;
+    status: AgentJobStatus;
+    phase: string;
+    progress: AgentJobProgress;
+    /** ISO 时间戳 */
+    startedAt: string;
+    /** ISO 时间戳，仅终态（completed/failed/canceled）存在 */
+    finishedAt?: string;
+    cancelRequested: boolean;
+    /** 取消请求说明（如「已请求取消：当前批次结束后停止」） */
+    cancelNote?: string;
+    /** 任务终态时的结果（与对应入口工具的旧返回结构一致，不含 jobId） */
+    result?: unknown;
+    error?: AgentJobError;
+}
+
+/** 三个长任务入口工具（library_add_tracks / library_add_folder / analysis_run）共用的可选等待参数。 */
+export interface AgentJobWaitOptions {
+    /** 是否同步等待任务完成（默认 true；wait:false 立即返回任务快照）。 */
+    wait?: boolean;
+    /** 同步等待上限（毫秒，0..600000）；到期未完成返回运行中任务快照而不是抛超时。 */
+    waitMs?: number;
 }
 
 /** 两枚令牌：control（查询 + 播放控制）与 admin（全部工具）。 */

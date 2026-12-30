@@ -2,7 +2,7 @@
 
 /**
  * AgentApiController 组装/生命周期测试（P0 合并版；stub electron + 真实 AgentBridge / ToolRegistry / AgentAuditLogger）。
- * 覆盖：24 工具注册、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
+ * 覆盖：26 工具注册（control 23 / admin 26）、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
  * playlist_play queueMode/operationId/TIMEOUT、新工具 IPC/桥命令、幂等、beforeCall 摘要、审计写入/读取、
  * 双令牌分别轮换、updateSettings 停用/启用/改端口、stop/unregister。
  * 依赖：先由 run-tests.cjs 编译主进程到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
@@ -313,13 +313,13 @@ async function mcpToolNames(port, token) {
     let rotatedAdminToken = null;
 
     try {
-        await test('controller: register() exposes 4 IPC handlers and registers all 24 tools', () => {
+        await test('controller: register() exposes 4 IPC handlers and registers all 26 tools', () => {
             for (const channel of ['agentApi:getSettings', 'agentApi:updateSettings', 'agentApi:rotateToken', 'agentApi:getAudit']) {
                 assert.ok(ipcHandlers.has(channel), channel);
             }
             assert.ok(fakeApp.listenerCount('browser-window-created') >= 1, 'bridge window hook registered');
-            assert.strictEqual(registry.list().length, 24);
-            assert.strictEqual(registry.list('control').length, 21);
+            assert.strictEqual(registry.list().length, 26);
+            assert.strictEqual(registry.list('control').length, 23);
             for (const definition of TOOL_DEFINITIONS) {
                 assert.ok(registry.has(definition.name), `tool ${definition.name} must be registered`);
             }
@@ -354,12 +354,12 @@ async function mcpToolNames(port, token) {
             assert.ok(!/token/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain token');
         });
 
-        await test('controller: live HTTP scope — control sees 21 tools, admin 24; control admin-only REST is 403', async () => {
+        await test('controller: live HTTP scope — control sees 23 tools, admin 26; control admin-only REST is 403', async () => {
             const controlTools = await mcpToolNames(actualPort, CONTROL);
-            assert.strictEqual(controlTools.length, 21);
+            assert.strictEqual(controlTools.length, 23);
             for (const adminTool of ADMIN_ONLY) assert.ok(!controlTools.includes(adminTool));
             const adminTools = await mcpToolNames(actualPort, ADMIN);
-            assert.strictEqual(adminTools.length, 24);
+            assert.strictEqual(adminTools.length, 26);
 
             const denied = await request(actualPort, 'POST', '/api/v1/analysis/run', {token: CONTROL, body: {}});
             assert.strictEqual(denied.status, 403, denied.text);
@@ -373,6 +373,16 @@ async function mcpToolNames(port, token) {
             assert.strictEqual(sys.json.data.running, true);
             const bad = await request(actualPort, 'GET', '/api/v1/system', {token: 'wrong'});
             assert.strictEqual(bad.status, 401);
+
+            // P1 job 工具：control 令牌可用（未知任务 → 404 NOT_FOUND）
+            const jobStatus = await request(actualPort, 'GET', '/api/v1/jobs/status?jobId=nope', {token: CONTROL});
+            assert.strictEqual(jobStatus.status, 404, jobStatus.text);
+            assert.strictEqual(jobStatus.json.error.code, 'NOT_FOUND');
+            const jobCancel = await request(actualPort, 'POST', '/api/v1/jobs/cancel', {
+                token: CONTROL, body: {jobId: 'nope'}
+            });
+            assert.strictEqual(jobCancel.status, 404, jobCancel.text);
+            assert.strictEqual(jobCancel.json.error.code, 'NOT_FOUND');
 
             // 真实 HTTP 入口的 playlist_play 入参校验（XOR playlist/tracks，对象形状）
             const both = await request(actualPort, 'POST', '/api/v1/player/playlist', {
@@ -711,8 +721,8 @@ async function mcpToolNames(port, token) {
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedAdmin.adminToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
 
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 24);
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 21);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 26);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 23);
 
             const persisted = JSON.parse(fs.readFileSync(path.join(userDataDir, 'agent-api-settings.json'), 'utf8'));
             assert.strictEqual(persisted.version, 2);
