@@ -1,12 +1,17 @@
 /**
  * 渲染端 Agent 命令服务：接收主进程经 preload 转发的请求，按 method 分发给现有播放控制层。
  *
- * 约定（docs/33 §5.3 + docs/35 P0 A1–A4）：
- * - 写命令经单条 FIFO 队列串行执行；`playback.getState` / `playback.getOperation` 直接读，不排队。
+ * 约定（docs/33 §5.3 + docs/35 P0 A1–A4 + P1 A5/A6）：
+ * - 写命令经带类别的串行队列执行（agentCommandQueue.ts）：新的播放控制类（transport）命令淘汰尚未执行的旧
+ *   transport 命令、并中止正在执行命令的可中止等待；队列编辑/参数调整等独立任务不参与淘汰；
+ * - `playback.getState` / `playback.getOperation` / `playback.cancelPending` 直接处理，不排队；
+ *   `playback.waitForChange` 在渲染端等待 revision 变化（playbackRevision.ts），一次桥往返；
  * - 状态一律以 `playbackStoreProvider.getState()` 为准，不读主进程缓存。
  * - 只有 AppLifecycleController 完成启动恢复后调用 `notifyReady()`，此前所有请求返回 RENDERER_NOT_READY。
  * - 播放器调用只走现有 PlaybackController / MusicBoxAPI / radioExploreStore，不新造播放逻辑。
- * - revision：订阅 PlaybackStore，比较忽略 position 的状态签名，从 1 起单调递增。
+ * - revision：由 PlaybackRevisionTracker 订阅 PlaybackStore，忽略 positionChanged，从 1 起单调递增。
+ * - 电台重排：新的 transport 命令到达/队列类命令执行时调用 api.invalidateRadioReorders() 作废旧代次；
+ *   正在等待电台重排的命令通过 AbortSignal 提前结束，旧重排不得稍后覆盖队列。
  * - operation：playlist_play 的操作记录保存在渲染进程内存（最多 100 条、TTL 2h），可经 playback.getOperation 查询。
  */
 
@@ -22,6 +27,11 @@ import {
     findQueueIndexByTrack
 } from '@/features/playback/domain/queueOperations';
 import {getRadioExplore, setRadioExplore} from '@/features/radio/radioExploreStore';
+import {AgentCommandError} from './agentCommandError';
+import {AgentWriteQueue, classifyAgentWriteMethod} from './agentCommandQueue';
+import type {AgentWriteCancelInfo, CancelPendingResult} from './agentCommandQueue';
+import {PlaybackRevisionTracker, parsePlaybackWaitParams} from './playbackRevision';
+import type {PlaybackChangeWaitResult} from './playbackRevision';
 import {
     AGENT_PLAY_MODES,
     DEFAULT_AGENT_QUEUE_LIMIT,
@@ -34,6 +44,7 @@ import {
 import type {AgentPlaybackState} from './playbackStateMapper';
 
 export type {AgentPlaybackState, AgentTrackSummary, AgentUpcomingMode} from './playbackStateMapper';
+export {AgentCommandError} from './agentCommandError';
 
 /** 电台重排等待上限（与 docs/33 §3.2 约定一致） */
 const RADIO_REORDER_TIMEOUT_MS = 10000;
@@ -80,7 +91,7 @@ export interface AgentCommandErrorPayload {
 }
 
 export type PlaylistQueueMode = 'replace' | 'append' | 'insertNext';
-export type OperationStatus = 'pending' | 'completed' | 'failed';
+export type OperationStatus = 'pending' | 'completed' | 'failed' | 'cancelled';
 
 /** A4：playlist_play 的渲染进程内存操作记录 */
 export interface PlaylistOperationRecord {
@@ -102,33 +113,19 @@ type AgentBridgeRespondPayload =
 
 interface RadioAttempt {
     timedOut: boolean;
+    /** 等待被 AbortSignal / 代次失效中止（命令被更新的播放意图取代） */
+    aborted?: boolean;
     beforeRevision: number;
     radio: AgentRadioInfo | null;
     state?: AgentPlaybackState;
-}
-
-class AgentCommandError extends Error {
-    readonly code: string;
-    readonly details?: unknown;
-
-    constructor(code: string, message: string, details?: unknown) {
-        super(message);
-        this.name = 'AgentCommandError';
-        this.code = code;
-        this.details = details;
-    }
 }
 
 export class AgentCommandService {
     private started = false;
     private ready = false;
     private unsubscribe: (() => void) | null = null;
-    private writeChain: Promise<void> = Promise.resolve();
-
-    private revision = 1;
-    private storeUnsubscribe: (() => void) | null = null;
-    private lastRevisionSignature: string | null = null;
-    private lastPlaylistRef: Track[] | null = null;
+    private writeQueue: AgentWriteQueue | null = null;
+    private revisionTracker: PlaybackRevisionTracker<AgentPlaybackState> | null = null;
 
     private readonly operations = new Map<string, PlaylistOperationRecord>();
 
@@ -141,6 +138,14 @@ export class AgentCommandService {
         }
         this.started = true;
         this.initRevisionTracking();
+        if (!this.writeQueue) {
+            this.writeQueue = new AgentWriteQueue({
+                execute: (context) => this.dispatchWrite(context.method, context.params, context.signal),
+                onCancelled: (info) => this.recordCancelledPendingWrite(info)
+            });
+        } else {
+            this.writeQueue.resume();
+        }
         this.unsubscribe = bridge.onRequest((request) => {
             void this.handleRequest(request);
         });
@@ -148,6 +153,12 @@ export class AgentCommandService {
     }
 
     stop(): void {
+        if (this.writeQueue) {
+            this.writeQueue.stop();
+        }
+        if (this.revisionTracker) {
+            this.revisionTracker.stop();
+        }
         if (this.unsubscribe) {
             try {
                 this.unsubscribe();
@@ -156,16 +167,6 @@ export class AgentCommandService {
             }
             this.unsubscribe = null;
         }
-        if (this.storeUnsubscribe) {
-            try {
-                this.storeUnsubscribe();
-            } catch (error) {
-                console.warn('⚠️ AgentCommandService: 取消状态订阅失败:', error);
-            }
-            this.storeUnsubscribe = null;
-        }
-        this.lastRevisionSignature = null;
-        this.lastPlaylistRef = null;
         this.started = false;
         this.ready = false;
     }
@@ -211,12 +212,25 @@ export class AgentCommandService {
                 this.respond({id, ok: true, result});
                 return;
             }
+            if (method === 'playback.waitForChange') {
+                const params = this.asObject(request.params);
+                const result = await this.commandWaitForChange(params);
+                this.respond({id, ok: true, result});
+                return;
+            }
+            if (method === 'playback.cancelPending') {
+                // 立即取消尚未执行的待处理写命令；不排在当前执行中的命令后面
+                this.asObject(request.params);
+                const result = this.commandCancelPending();
+                this.respond({id, ok: true, result});
+                return;
+            }
             if (!WRITE_METHODS.has(method)) {
                 throw new AgentCommandError('NOT_FOUND', `未知的渲染端命令: ${method || '(empty)'}`);
             }
 
             const params = this.asObject(request.params);
-            const result = await this.enqueueWrite(() => this.dispatchWrite(method, params));
+            const result = await this.enqueueWrite(method, params);
             this.respond({id, ok: true, result});
         } catch (error) {
             const payload = this.toErrorPayload(error);
@@ -234,13 +248,30 @@ export class AgentCommandService {
         }
     }
 
-    private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
-        const run = this.writeChain.then(task);
-        this.writeChain = run.then(() => undefined, () => undefined);
-        return run;
+    private enqueueWrite(method: string, params: Record<string, unknown>): Promise<unknown> {
+        if (!this.writeQueue) {
+            return Promise.reject(new AgentCommandError('RENDERER_UNAVAILABLE', '渲染端命令队列尚未启动'));
+        }
+        if (classifyAgentWriteMethod(method, params) === 'transport') {
+            // 新的播放控制意图一到就立即使旧电台重排作废（即使旧命令仍在等待中）
+            this.invalidateRadioReorders();
+        }
+        return this.writeQueue.enqueue(method, params);
     }
 
-    private async dispatchWrite(method: string, params: Record<string, unknown>): Promise<unknown> {
+    private invalidateRadioReorders(): void {
+        try {
+            api.invalidateRadioReorders();
+        } catch (error) {
+            console.warn('⚠️ AgentCommandService: 作废旧电台重排失败:', error);
+        }
+    }
+
+    private async dispatchWrite(
+        method: string,
+        params: Record<string, unknown>,
+        signal: AbortSignal
+    ): Promise<unknown> {
         switch (method) {
             case 'playback.play':
                 return await this.commandPlay();
@@ -257,9 +288,9 @@ export class AgentCommandService {
             case 'playback.setVolume':
                 return await this.commandSetVolume(params);
             case 'playback.setMode':
-                return await this.commandSetMode(params);
+                return await this.commandSetMode(params, signal);
             case 'playback.playPlaylist':
-                return await this.commandPlayPlaylist(params);
+                return await this.commandPlayPlaylist(params, signal);
             case 'playback.playTrack':
                 return await this.commandPlayTrack(params);
             case 'playback.insertNext':
@@ -278,59 +309,19 @@ export class AgentCommandService {
     // ---------------------------------------------------------------------
 
     private initRevisionTracking(): void {
-        if (this.storeUnsubscribe) return;
-        const state = playbackStoreProvider.getState();
-        this.lastRevisionSignature = this.buildRevisionSignature(state);
-        this.lastPlaylistRef = state.playlist ?? null;
-        if (this.revision < 1) this.revision = 1;
-        this.storeUnsubscribe = playbackStoreProvider.getStore().subscribe((nextState, change) => {
-            // 播放位置的 200ms tick / seek 位置更新不递增 revision
-            if (change.type === 'positionChanged') return;
-            this.updateRevision(nextState);
-        });
-    }
-
-    private getTrackSignatureKey(track: Track | null | undefined): string {
-        if (!track) return '';
-        const raw = track as Track & {path?: unknown; fileId?: unknown};
-        const filePath = typeof raw.filePath === 'string' && raw.filePath
-            ? raw.filePath
-            : (typeof raw.path === 'string' ? raw.path : '');
-        return [
-            String(raw.fileId ?? ''),
-            filePath,
-            String(raw.title ?? ''),
-            String(raw.artist ?? ''),
-            String(raw.album ?? ''),
-            String(raw.duration ?? '')
-        ].join('\u0001');
-    }
-
-    private buildRevisionSignature(state: Readonly<PlaybackState>): string {
-        const playlist = Array.isArray(state.playlist) ? state.playlist : [];
-        const first = playlist.length > 0 ? this.getTrackSignatureKey(playlist[0]) : '';
-        const last = playlist.length > 0 ? this.getTrackSignatureKey(playlist[playlist.length - 1]) : '';
-        return [
-            state.isPlaying === true ? '1' : '0',
-            this.getTrackSignatureKey(state.currentTrack),
-            String(state.currentIndex),
-            String(playlist.length),
-            first,
-            last,
-            String(state.playMode),
-            String(state.volume),
-            String(state.duration)
-        ].join('\u0002');
-    }
-
-    private updateRevision(state: Readonly<PlaybackState>): void {
-        const signature = this.buildRevisionSignature(state);
-        const playlistRef = state.playlist ?? null;
-        if (signature !== this.lastRevisionSignature || playlistRef !== this.lastPlaylistRef) {
-            this.lastRevisionSignature = signature;
-            this.lastPlaylistRef = playlistRef;
-            this.revision += 1;
+        if (!this.revisionTracker) {
+            this.revisionTracker = new PlaybackRevisionTracker<AgentPlaybackState>({
+                getState: () => playbackStoreProvider.getState(),
+                subscribe: (listener) => playbackStoreProvider.getStore().subscribe((state, change) => listener(state, change))
+            }, {
+                buildSnapshot: (state, revision) => buildAgentPlaybackState(state, {
+                    revision,
+                    upcomingLimit: DEFAULT_AGENT_UPCOMING_LIMIT
+                }),
+                initialRevision: 1
+            });
         }
+        this.revisionTracker.start();
     }
 
     // ---------------------------------------------------------------------
@@ -385,6 +376,63 @@ export class AgentCommandService {
         return this.cloneOperation(record);
     }
 
+    /** A6：等待 revision > sinceRevision 或超时；等待全程在渲染端进行（一次桥往返） */
+    private async commandWaitForChange(
+        params: Record<string, unknown>
+    ): Promise<PlaybackChangeWaitResult<AgentPlaybackState>> {
+        const {sinceRevision, timeoutMs} = parsePlaybackWaitParams(params.sinceRevision, params.timeoutMs);
+        if (!this.revisionTracker) {
+            throw new AgentCommandError('RENDERER_NOT_READY', '播放状态跟踪尚未启动');
+        }
+        return await this.revisionTracker.waitForChange(sinceRevision, timeoutMs);
+    }
+
+    /** A5：取消全部尚未执行的待处理写命令（不中止正在执行的命令） */
+    private commandCancelPending(): CancelPendingResult {
+        if (!this.writeQueue) {
+            return {cancelledCount: 0, cancelled: []};
+        }
+        return this.writeQueue.cancelPending();
+    }
+
+    /** 待执行命令被淘汰/取消/停止时，为尚未创建记录的 playlist_play 补一条 cancelled/failed 记录 */
+    private recordCancelledPendingWrite(info: AgentWriteCancelInfo): void {
+        if (info.method !== 'playback.playPlaylist') return;
+        const operationId = info.params.operationId;
+        if (typeof operationId !== 'string' || !operationId) return;
+        if (this.operations.has(operationId)) return;
+        const rawQueueMode = info.params.queueMode;
+        const queueMode: PlaylistQueueMode = rawQueueMode === 'append' || rawQueueMode === 'insertNext'
+            ? rawQueueMode
+            : 'replace';
+        const now = Date.now();
+        const stopped = info.reason === 'stopped';
+        const message = info.reason === 'superseded'
+            ? '命令在开始执行前被更新的播放意图取代'
+            : stopped
+                ? '渲染端已停止，命令未执行'
+                : '命令在开始执行前被 playback_cancel_pending 取消';
+        this.registerOperation({
+            operationId,
+            method: 'playlist_play',
+            queueMode,
+            status: stopped ? 'failed' : 'cancelled',
+            startedAt: now,
+            finishedAt: now,
+            state: this.snapshot(),
+            error: {
+                code: stopped ? 'RENDERER_UNAVAILABLE' : 'CANCELLED',
+                message,
+                details: {
+                    reason: info.reason,
+                    method: info.method,
+                    ...(info.supersededBy ? {supersededBy: info.supersededBy} : {}),
+                    operationId
+                }
+            }
+        });
+    }
+
     private snapshot(options: {
         includeQueue?: boolean;
         queueLimit?: number;
@@ -392,7 +440,7 @@ export class AgentCommandService {
     } = {}): AgentPlaybackState {
         return buildAgentPlaybackState(playbackStoreProvider.getState(), {
             ...options,
-            revision: this.revision
+            revision: this.revisionTracker ? this.revisionTracker.getRevision() : 1
         });
     }
 
@@ -519,7 +567,10 @@ export class AgentCommandService {
     // 写命令：模式
     // ---------------------------------------------------------------------
 
-    private async commandSetMode(params: Record<string, unknown>): Promise<{state: AgentPlaybackState; radio?: AgentRadioInfo}> {
+    private async commandSetMode(
+        params: Record<string, unknown>,
+        signal: AbortSignal
+    ): Promise<{state: AgentPlaybackState; radio?: AgentRadioInfo}> {
         const mode = this.requireMode(params.mode);
         const beforeMode = playbackStoreProvider.getState().playMode;
 
@@ -551,7 +602,7 @@ export class AgentCommandService {
             };
         }
 
-        const radio = await this.enterRadioAndWait();
+        const radio = await this.enterRadioAndWait(signal);
         await this.tick();
         return {state: this.snapshot(), radio};
     }
@@ -562,6 +613,8 @@ export class AgentCommandService {
 
     private async commandInsertNext(params: Record<string, unknown>): Promise<AgentPlaybackState> {
         const tracks = this.requirePlaylistTracks(params.tracks);
+        // 队列编辑属于独立任务：执行时使旧的电台重排/续接失效，避免稍后覆盖刚插入的曲目
+        this.invalidateRadioReorders();
         const ok = await api.insertTracksAfterCurrent(tracks);
         if (!ok) {
             throw new AgentCommandError('PLAYBACK_FAILED', '插入下一首播放队列失败', {
@@ -668,6 +721,8 @@ export class AgentCommandService {
         const removingCurrent = before.currentIndex === index;
         const queueLengthAfter = (before.playlist?.length ?? 0) - 1;
 
+        // 队列编辑属于独立任务：执行时使旧的电台重排/续接失效
+        this.invalidateRadioReorders();
         const ok = await api.removeQueueIndex(index);
         if (!ok) {
             throw new AgentCommandError('PLAYBACK_FAILED', '移除队列曲目失败', {
@@ -713,7 +768,10 @@ export class AgentCommandService {
         return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     }
 
-    private async commandPlayPlaylist(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    private async commandPlayPlaylist(
+        params: Record<string, unknown>,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const rawOperationId = params.operationId;
         let operationId: string;
         if (rawOperationId === undefined || rawOperationId === null || rawOperationId === '') {
@@ -742,7 +800,7 @@ export class AgentCommandService {
         this.registerOperation(record);
 
         try {
-            const result = await this.executePlayPlaylist(params, queueMode, operationId, record);
+            const result = await this.executePlayPlaylist(params, queueMode, operationId, record, signal);
             if (!record.state) {
                 record.state = this.snapshot();
             }
@@ -760,7 +818,7 @@ export class AgentCommandService {
                 throw commandError;
             }
 
-            record.status = 'failed';
+            record.status = commandError.code === 'CANCELLED' ? 'cancelled' : 'failed';
             record.finishedAt = Date.now();
             record.state = this.snapshot();
             record.error = {
@@ -776,8 +834,11 @@ export class AgentCommandService {
         params: Record<string, unknown>,
         queueMode: PlaylistQueueMode,
         operationId: string,
-        record: PlaylistOperationRecord
+        record: PlaylistOperationRecord,
+        signal: AbortSignal
     ): Promise<Record<string, unknown>> {
+        // 本次队列/播放意图开始执行：先作废任何仍在途的旧电台重排与续接
+        this.invalidateRadioReorders();
         if (queueMode === 'append' || queueMode === 'insertNext') {
             // 防御性忽略 mode/startIndex/explore/persistExplore
             const tracks = this.requirePlaylistTracks(params.tracks);
@@ -899,8 +960,18 @@ export class AgentCommandService {
         const requestExploreOverride = explore !== undefined && !persistExplore ? explore : undefined;
         const attempt = await this.attemptRadioReorder({
             exploreOverride: requestExploreOverride,
-            exploreForReport: effectiveExplore
+            exploreForReport: effectiveExplore,
+            signal
         });
+
+        if (attempt.aborted) {
+            throw new AgentCommandError('CANCELLED', '电台重排等待被更新的播放命令中止', {
+                reason: 'superseded',
+                phase: 'radio-reorder',
+                operationId,
+                state: attempt.state ?? this.snapshot()
+            });
+        }
 
         if (attempt.timedOut) {
             const stateAtTimeout = attempt.state ?? this.snapshot();
@@ -954,6 +1025,23 @@ export class AgentCommandService {
             );
             const record = this.operations.get(operationId);
             if (!record || record.status !== 'pending') return;
+
+            if (wait.cancelled) {
+                record.status = 'cancelled';
+                record.finishedAt = Date.now();
+                record.state = this.snapshot();
+                record.error = {
+                    code: 'CANCELLED',
+                    message: '电台后台重排已被后续播放操作取消',
+                    details: {
+                        reason: 'superseded',
+                        phase: 'radio-reorder',
+                        explore: effectiveExplore,
+                        operationId
+                    }
+                };
+                return;
+            }
 
             if (wait.completed) {
                 const radio = this.buildRadioInfo(wait.outcome, effectiveExplore);
@@ -1058,14 +1146,22 @@ export class AgentCommandService {
     private async attemptRadioReorder(options: {
         exploreOverride?: number;
         exploreForReport?: number;
+        signal?: AbortSignal;
     } = {}): Promise<RadioAttempt> {
         const exploreForReport = options.exploreForReport ?? getRadioExplore();
-
-        // 若上一轮电台重排仍在进行（例如 UI 触发的），先等它收尾；此时模式已是 sequence，
-        // 旧重排会自行放弃。否则新的 setPlayMode('radio') 会复用旧 in-flight 而不会启动新重排。
-        if (api.isRadioReorderInFlight()) {
-            await api.waitForRadioReorder(Math.min(2000, RADIO_REORDER_TIMEOUT_MS));
+        const signal = options.signal;
+        if (signal?.aborted) {
+            return {
+                timedOut: false,
+                aborted: true,
+                beforeRevision: api.getRadioReorderRevision(),
+                radio: null,
+                state: this.snapshot()
+            };
         }
+
+        // A5：每次触发都开启新代次（MusicBoxAPI 不再复用旧 in-flight）；旧代次由 epoch 校验作废，
+        // 因此这里不再需要先等上一轮收尾，减少快速连续命令的延迟。
         const beforeRevision = api.getRadioReorderRevision();
         const hasExploreOverride = typeof options.exploreOverride === 'number';
         if (hasExploreOverride) {
@@ -1097,7 +1193,16 @@ export class AgentCommandService {
             };
         }
 
-        const wait = await api.waitForRadioReorder(RADIO_REORDER_TIMEOUT_MS, beforeRevision);
+        const wait = await api.waitForRadioReorder(RADIO_REORDER_TIMEOUT_MS, beforeRevision, signal);
+        if (wait.aborted || wait.cancelled || signal?.aborted) {
+            return {
+                timedOut: false,
+                aborted: true,
+                beforeRevision,
+                radio: null,
+                state: this.snapshot()
+            };
+        }
         if (!wait.completed) {
             return {
                 timedOut: true,
@@ -1114,9 +1219,16 @@ export class AgentCommandService {
         };
     }
 
-    /** setMode 用：触发并等待重排；超时抛 TIMEOUT（无 operation） */
-    private async enterRadioAndWait(): Promise<AgentRadioInfo> {
-        const attempt = await this.attemptRadioReorder({exploreForReport: getRadioExplore()});
+    /** setMode 用：触发并等待重排；超时抛 TIMEOUT，被更新的播放意图中止抛 CANCELLED（无 operation） */
+    private async enterRadioAndWait(signal: AbortSignal): Promise<AgentRadioInfo> {
+        const attempt = await this.attemptRadioReorder({exploreForReport: getRadioExplore(), signal});
+        if (attempt.aborted) {
+            throw new AgentCommandError('CANCELLED', '电台重排等待被更新的播放命令中止', {
+                reason: 'superseded',
+                phase: 'radio-reorder',
+                state: attempt.state ?? this.snapshot()
+            });
+        }
         if (attempt.timedOut) {
             throw new AgentCommandError('TIMEOUT', `相似电台重排超时（${RADIO_REORDER_TIMEOUT_MS}ms）`, {
                 phase: 'radio-reorder',

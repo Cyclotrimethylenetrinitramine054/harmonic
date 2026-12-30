@@ -2,8 +2,8 @@
 
 /**
  * AgentApiController 组装/生命周期测试（P0 合并版；stub electron + 真实 AgentBridge / ToolRegistry / AgentAuditLogger）。
- * 覆盖：24 工具注册、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
- * playlist_play queueMode/operationId/TIMEOUT、新工具 IPC/桥命令、幂等、beforeCall 摘要、审计写入/读取、
+ * 覆盖：26 工具注册、v2 视图（controlToken/adminToken/auditFile）、EADDRINUSE 回退、scope 拒绝/可见性、
+ * playlist_play queueMode/operationId/TIMEOUT、新工具 IPC/桥命令（含 A5 cancel_pending / A6 wait_for_change 桥超时）、幂等、beforeCall 摘要、审计写入/读取、
  * 双令牌分别轮换、updateSettings 停用/启用/改端口、stop/unregister。
  * 依赖：先由 run-tests.cjs 编译主进程到 temp/agent-api-p0-wd/build（或设置 AGENT_API_BUILD_DIR）。
  * 运行：node _tools/dev/agent-api/test-controller.cjs
@@ -48,6 +48,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 const {AgentApiController} = agentModule('AgentApiController');
+const {AgentBridge} = agentModule('AgentBridge');
 const {AGENT_API_INFO_FILE} = agentModule('AgentDiscovery');
 const {TOOL_DEFINITIONS, ToolError} = agentModule('ToolRegistry');
 
@@ -238,6 +239,19 @@ async function mcpToolNames(port, token) {
                 respond({operationId: params.operationId, status: 'completed', method: 'playback.playPlaylist', state: makeState()});
                 return;
             }
+            if (method === 'playback.cancelPending') {
+                respond({cancelledCount: 1, cancelled: [{method: 'playback.pause'}]});
+                return;
+            }
+            if (method === 'playback.waitForChange') {
+                const revision = 3;
+                respond({
+                    changed: params.sinceRevision < revision,
+                    revision,
+                    state: {...makeState(), revision}
+                });
+                return;
+            }
             if (method === 'playback.jumpTo' || method === 'playback.removeFromQueue') {
                 respond({state: makeState(), echo: params});
                 return;
@@ -313,13 +327,13 @@ async function mcpToolNames(port, token) {
     let rotatedAdminToken = null;
 
     try {
-        await test('controller: register() exposes 4 IPC handlers and registers all 24 tools', () => {
+        await test('controller: register() exposes 4 IPC handlers and registers all 26 tools', () => {
             for (const channel of ['agentApi:getSettings', 'agentApi:updateSettings', 'agentApi:rotateToken', 'agentApi:getAudit']) {
                 assert.ok(ipcHandlers.has(channel), channel);
             }
             assert.ok(fakeApp.listenerCount('browser-window-created') >= 1, 'bridge window hook registered');
-            assert.strictEqual(registry.list().length, 24);
-            assert.strictEqual(registry.list('control').length, 21);
+            assert.strictEqual(registry.list().length, 26);
+            assert.strictEqual(registry.list('control').length, 23);
             for (const definition of TOOL_DEFINITIONS) {
                 assert.ok(registry.has(definition.name), `tool ${definition.name} must be registered`);
             }
@@ -354,12 +368,12 @@ async function mcpToolNames(port, token) {
             assert.ok(!/token/i.test(fs.readFileSync(discoveryPath, 'utf8')), 'discovery file must not contain token');
         });
 
-        await test('controller: live HTTP scope — control sees 21 tools, admin 24; control admin-only REST is 403', async () => {
+        await test('controller: live HTTP scope — control sees 23 tools, admin 26; control admin-only REST is 403', async () => {
             const controlTools = await mcpToolNames(actualPort, CONTROL);
-            assert.strictEqual(controlTools.length, 21);
+            assert.strictEqual(controlTools.length, 23);
             for (const adminTool of ADMIN_ONLY) assert.ok(!controlTools.includes(adminTool));
             const adminTools = await mcpToolNames(actualPort, ADMIN);
-            assert.strictEqual(adminTools.length, 24);
+            assert.strictEqual(adminTools.length, 26);
 
             const denied = await request(actualPort, 'POST', '/api/v1/analysis/run', {token: CONTROL, body: {}});
             assert.strictEqual(denied.status, 403, denied.text);
@@ -604,6 +618,134 @@ async function mcpToolNames(port, token) {
             assert.deepStrictEqual(last2.params, {upcomingLimit: 2});
         });
 
+        await test('playback_wait_for_change: bridges playback.waitForChange; default/边界 timeoutMs; bridge timeout = timeoutMs + 5000', async () => {
+            const originalRequest = controller.bridge.request.bind(controller.bridge);
+            const bridgeCalls = [];
+            controller.bridge.request = (method, params, options) => {
+                bridgeCalls.push({method, params, options});
+                return originalRequest(method, params, options);
+            };
+            try {
+                capturedRequests.length = 0;
+                const first = await callTool('playback_wait_for_change', {sinceRevision: 1, timeoutMs: 1200});
+                assert.strictEqual(first.ok, true, JSON.stringify(first));
+                assert.strictEqual(first.data.changed, true);
+                assert.strictEqual(first.data.revision, 3);
+                assert.strictEqual(first.data.state.revision, 3);
+                let call = bridgeCalls.find(item => item.method === 'playback.waitForChange');
+                assert.deepStrictEqual(call.params, {sinceRevision: 1, timeoutMs: 1200});
+                assert.strictEqual(call.options.timeoutMs, 6200, 'bridge timeout must exceed wait timeout');
+                assert.strictEqual(countRequests('playback.getState'), 0, 'read-only wait must not run beforeCall');
+
+                bridgeCalls.length = 0;
+                const defaults = await callTool('playback_wait_for_change', {sinceRevision: 5});
+                assert.strictEqual(defaults.ok, true, JSON.stringify(defaults));
+                assert.strictEqual(defaults.data.changed, false);
+                call = bridgeCalls.find(item => item.method === 'playback.waitForChange');
+                assert.deepStrictEqual(call.params, {sinceRevision: 5, timeoutMs: 10000});
+                assert.strictEqual(call.options.timeoutMs, 15000);
+
+                bridgeCalls.length = 0;
+                const zero = await callTool('playback_wait_for_change', {sinceRevision: 0, timeoutMs: 0});
+                assert.strictEqual(zero.ok, true, JSON.stringify(zero));
+                call = bridgeCalls.find(item => item.method === 'playback.waitForChange');
+                assert.deepStrictEqual(call.params, {sinceRevision: 0, timeoutMs: 0});
+                assert.strictEqual(call.options.timeoutMs, 5000);
+
+                bridgeCalls.length = 0;
+                const max = await callTool('playback_wait_for_change', {sinceRevision: 2, timeoutMs: 25000});
+                assert.strictEqual(max.ok, true, JSON.stringify(max));
+                call = bridgeCalls.find(item => item.method === 'playback.waitForChange');
+                assert.deepStrictEqual(call.params, {sinceRevision: 2, timeoutMs: 25000});
+                assert.strictEqual(call.options.timeoutMs, 30000);
+
+                // 非法参数在 schema / 控制器层即被拒绝，不触发桥请求
+                bridgeCalls.length = 0;
+                for (const [args, label] of [
+                    [{}, 'missing sinceRevision'],
+                    [{sinceRevision: -1}, 'negative sinceRevision'],
+                    [{sinceRevision: 1.5}, 'fractional sinceRevision'],
+                    [{sinceRevision: 1, timeoutMs: -1}, 'negative timeoutMs'],
+                    [{sinceRevision: 1, timeoutMs: 25001}, 'timeoutMs too large'],
+                    [{sinceRevision: 1, timeoutMs: 1.5}, 'fractional timeoutMs']
+                ]) {
+                    const bad = await callTool('playback_wait_for_change', args);
+                    assert.strictEqual(bad.ok, false, label);
+                    assert.strictEqual(bad.error.code, 'INVALID_ARGUMENT', label);
+                }
+                assert.strictEqual(
+                    bridgeCalls.filter(item => item.method === 'playback.waitForChange').length,
+                    0,
+                    'invalid args must not reach bridge'
+                );
+            } finally {
+                controller.bridge.request = originalRequest;
+            }
+        });
+
+        await test('playback_cancel_pending: bridges playback.cancelPending with {}; clientRequestId replays without calling bridge', async () => {
+            capturedRequests.length = 0;
+            const first = await callTool('playback_cancel_pending', {clientRequestId: 'cancel-ctrl-1'});
+            assert.strictEqual(first.ok, true, JSON.stringify(first));
+            assert.strictEqual(first.data.cancelledCount, 1);
+            assert.strictEqual(first.data.cancelled[0].method, 'playback.pause');
+            const cancelCall = lastRequest('playback.cancelPending');
+            assert.ok(cancelCall);
+            assert.deepStrictEqual(cancelCall.params, {});
+            assert.strictEqual(countRequests('playback.cancelPending'), 1);
+
+            const replay = await callTool('playback_cancel_pending', {clientRequestId: 'cancel-ctrl-1'});
+            assert.strictEqual(replay.ok, true, JSON.stringify(replay));
+            assert.deepStrictEqual(replay.data, first.data);
+            assert.strictEqual(countRequests('playback.cancelPending'), 1, 'replay must not call bridge again');
+
+            const fresh = await callTool('playback_cancel_pending', {});
+            assert.strictEqual(fresh.ok, true, JSON.stringify(fresh));
+            assert.strictEqual(countRequests('playback.cancelPending'), 2);
+        });
+
+        await test('AgentBridge.request: honors options.timeoutMs and rejects TIMEOUT with method/timeout details', async () => {
+            const silentWebContents = Object.assign(new EventEmitter(), {
+                isDestroyed: () => false,
+                isLoading: () => false,
+                send() {
+                    // 故意不响应，验证桥按调用方给定的 timeoutMs 超时
+                }
+            });
+            const silentWindow = Object.assign(new EventEmitter(), {
+                webContents: silentWebContents,
+                isDestroyed: () => false,
+                isVisible: () => true,
+                show() {},
+                focus() {},
+                restore() {}
+            });
+            const bridge = new AgentBridge({getMainWindow: () => silentWindow});
+            bridge.register();
+            fakeIpc.emit('agent:ready', {sender: silentWebContents});
+            try {
+                const startedAt = Date.now();
+                let caught = null;
+                try {
+                    await bridge.request('playback.waitForChange', {sinceRevision: 1}, {timeoutMs: 60});
+                } catch (error) {
+                    caught = error;
+                }
+                const elapsed = Date.now() - startedAt;
+                assert.ok(caught, 'request must reject on timeout');
+                assert.strictEqual(caught.code, 'TIMEOUT');
+                assert.strictEqual(caught.details.method, 'playback.waitForChange');
+                assert.strictEqual(caught.details.timeoutMs, 60);
+                assert.ok(elapsed >= 45 && elapsed < 800, `timeout should follow options.timeoutMs, got ${elapsed}ms`);
+                // 默认超时值仍为 15000ms（只验证 normalizeTimeout，不实际等待）
+                assert.strictEqual(bridge.normalizeTimeout(undefined), 15000);
+                assert.strictEqual(bridge.normalizeTimeout(0), 15000);
+                assert.strictEqual(bridge.normalizeTimeout(30000), 30000);
+            } finally {
+                bridge.unregister();
+            }
+        });
+
         await test('beforeCall + audit: playback before/after summaries recorded; FORBIDDEN attempt audited; no tokens in file', async () => {
             capturedRequests.length = 0;
             const pause = await callTool('playback_pause', {});
@@ -711,8 +853,8 @@ async function mcpToolNames(port, token) {
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedAdmin.adminToken})).status, 200);
             assert.strictEqual((await request(actualPort, 'GET', '/api/v1/system', {token: rotatedControl.controlToken})).status, 200);
 
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 24);
-            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 21);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedAdmin.adminToken)).length, 26);
+            assert.strictEqual((await mcpToolNames(actualPort, rotatedControl.controlToken)).length, 23);
 
             const persisted = JSON.parse(fs.readFileSync(path.join(userDataDir, 'agent-api-settings.json'), 'utf8'));
             assert.strictEqual(persisted.version, 2);

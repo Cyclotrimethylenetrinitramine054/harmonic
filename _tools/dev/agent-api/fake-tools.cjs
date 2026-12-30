@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * 假工具实现（P0：24 个工具 = 原 19 + 5 个播放队列/操作查询工具）。
- * 给 ToolRegistry 注册全部 24 个工具的假 handler，返回固定假数据或按参数触发业务错误；
+ * 假工具实现（P0 + P1 播放可靠性：26 个工具 = 原 19 + 5 个 P0 工具 + 2 个 P1 工具）。
+ * 给 ToolRegistry 注册全部 26 个工具的假 handler，返回固定假数据或按参数触发业务错误；
  * 供 test-protocol.cjs、test-mcp-client.mjs、test-dsh-client.mjs 共用，不接触真实曲库 / 播放器 / Electron。
  */
 
@@ -30,7 +30,9 @@ const EXPECTED_TOOL_NAMES = [
     'playback_insert_next',
     'playback_jump_to',
     'playback_remove_from_queue',
-    'playback_get_operation'
+    'playback_get_operation',
+    'playback_cancel_pending',
+    'playback_wait_for_change'
 ];
 
 const ADMIN_ONLY_TOOL_NAMES = ['library_add_tracks', 'library_add_folder', 'analysis_run'];
@@ -65,6 +67,7 @@ function buildFakeHandlers(ToolError) {
             if (args.text === 'timeout') throw new ToolError('TIMEOUT', 'slow');
             if (args.text === 'ambiguous') throw new ToolError('PLAYLIST_AMBIGUOUS', 'ambiguous');
             if (args.text === 'queue-empty') throw new ToolError('QUEUE_EMPTY', 'empty queue');
+            if (args.text === 'cancelled') throw new ToolError('CANCELLED', 'command superseded', {reason: 'superseded'});
             if (args.text === 'slow') return new Promise(resolve => setTimeout(() => resolve({slow: true}), 500));
             return {total: 1, offset: 0, limit: 50, items: [], echo: args};
         },
@@ -100,7 +103,14 @@ function buildFakeHandlers(ToolError) {
         playback_insert_next: args => ({inserted: args.track ? 1 : (args.tracks?.length ?? 0), echo: args}),
         playback_jump_to: args => ({isPlaying: true, echo: args}),
         playback_remove_from_queue: args => ({isPlaying: false, echo: args}),
-        playback_get_operation: args => ({operationId: args.operationId, status: 'completed', method: 'playback.playPlaylist', echo: args})
+        playback_get_operation: args => ({operationId: args.operationId, status: 'completed', method: 'playback.playPlaylist', echo: args}),
+        playback_cancel_pending: args => ({cancelledCount: 0, cancelled: [], echo: args}),
+        playback_wait_for_change: args => ({
+            changed: false,
+            revision: args.sinceRevision ?? 0,
+            state: {isPlaying: false, revision: args.sinceRevision ?? 0},
+            echo: args
+        })
     };
 }
 

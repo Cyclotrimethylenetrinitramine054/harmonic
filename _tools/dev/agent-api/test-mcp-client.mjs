@@ -3,8 +3,8 @@
  *
  * 进程内启动临时 AgentApiServer（127.0.0.1:0 随机端口、随机双令牌 control/admin、假工具），
  * 用 SDK 的 Client + StreamableHTTPClientTransport 完成：
- *   admin：initialize/session → tools/list(24，不含 requiredScope) → tools/call（成功/业务错误/错参 isError）
- *   control：独立 session → tools/list(21) → admin-only call 返回 isError+FORBIDDEN → 控制类工具成功
+ *   admin：initialize/session → tools/list(26，不含 requiredScope) → tools/call（成功/业务错误/错参 isError）
+ *   control：独立 session → tools/list(23) → admin-only call 返回 isError+FORBIDDEN → 控制类工具成功（含 P1 新工具）
  *   → 错误令牌 401 → DELETE/close 清理。
  *
  * 运行：node _tools/dev/agent-api/test-mcp-client.mjs（需先编译主进程）
@@ -129,15 +129,15 @@ try {
         console.log(`      admin sessionId=${adminTransport.sessionId.slice(0, 8)}… protocolVersion=${adminTransport.protocolVersion}`);
     });
 
-    await test('tools/list：admin 拿到 24 个工具，名字/schema 与 ToolRegistry 一致，且不含 requiredScope', async () => {
+    await test('tools/list：admin 拿到 26 个工具，名字/schema 与 ToolRegistry 一致，且不含 requiredScope', async () => {
         const listed = await adminClient.listTools();
         assert.ok(Array.isArray(listed.tools));
-        assert.equal(listed.tools.length, 24);
+        assert.equal(listed.tools.length, 26);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, EXPECTED_TOOL_NAMES);
         assert.deepEqual(names, registry.list().map(tool => tool.name));
-        assert.equal(registry.list().length, 24);
-        assert.equal(registry.list('control').length, 21);
+        assert.equal(registry.list().length, 26);
+        assert.equal(registry.list('control').length, 23);
         assertMcpToolShape(listed.tools);
         // 写工具 schema 带 clientRequestId；读工具不带
         for (const tool of listed.tools) {
@@ -172,6 +172,29 @@ try {
         assert.deepEqual(payload.data.echo, args);
     });
 
+    await test('tools/call：P1 新工具 playback_wait_for_change / playback_cancel_pending 可用且 schema 生效', async () => {
+        const wait = await adminClient.callTool({name: 'playback_wait_for_change', arguments: {sinceRevision: 2, timeoutMs: 0}});
+        assert.equal(wait.isError, false);
+        const waitPayload = parseToolResult(wait);
+        assert.equal(waitPayload.ok, true);
+        assert.equal(waitPayload.data.changed, false);
+        assert.deepEqual(waitPayload.data.echo, {sinceRevision: 2, timeoutMs: 0});
+
+        const cancel = await adminClient.callTool({
+            name: 'playback_cancel_pending', arguments: {clientRequestId: 'mcp-cancel-1'}
+        });
+        assert.equal(cancel.isError, false);
+        const cancelPayload = parseToolResult(cancel);
+        assert.equal(cancelPayload.ok, true);
+        assert.equal(cancelPayload.data.cancelledCount, 0);
+        assert.deepEqual(cancelPayload.data.cancelled, []);
+        assert.equal(cancelPayload.data.echo.clientRequestId, undefined);
+
+        const badWait = await adminClient.callTool({name: 'playback_wait_for_change', arguments: {sinceRevision: -1}});
+        assert.equal(badWait.isError, true);
+        assert.equal(parseToolResult(badWait).error.code, 'INVALID_ARGUMENT');
+    });
+
     await test('tools/call：业务错误（TRACK_NOT_FOUND）映射为 isError=true + 结构化 error', async () => {
         const result = await adminClient.callTool({name: 'playlist_play', arguments: {tracks: ['fail']}});
         assert.equal(result.isError, true);
@@ -203,7 +226,7 @@ try {
         assert.equal(parseToolResult(unknownTool).error.code, 'NOT_FOUND');
     });
 
-    await test('control 客户端：独立 session tools/list 21；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
+    await test('control 客户端：独立 session tools/list 23；admin-only 工具 isError+FORBIDDEN；控制类工具可用', async () => {
         await controlClient.connect(controlTransport);
         controlConnected = true;
         assert.match(controlTransport.sessionId ?? '', /^[A-Za-z0-9_-]{43}$/);
@@ -211,7 +234,7 @@ try {
         assert.ok(['2025-06-18', '2025-11-25'].includes(controlTransport.protocolVersion));
 
         const listed = await controlClient.listTools();
-        assert.equal(listed.tools.length, 21);
+        assert.equal(listed.tools.length, 23);
         const names = listed.tools.map(tool => tool.name);
         assert.deepEqual(names, CONTROL_TOOL_NAMES);
         for (const adminTool of ADMIN_ONLY_TOOL_NAMES) {
@@ -247,9 +270,18 @@ try {
         assert.equal(playPayload.data.queueMode, 'insertNext');
         assert.deepEqual(playPayload.data.echo, {track: 'id-a'});
 
+        const wait = await controlClient.callTool({
+            name: 'playback_wait_for_change', arguments: {sinceRevision: 0, timeoutMs: 0}
+        });
+        assert.equal(wait.isError, false);
+        assert.equal(parseToolResult(wait).data.echo.sinceRevision, 0);
+        const cancel = await controlClient.callTool({name: 'playback_cancel_pending', arguments: {}});
+        assert.equal(cancel.isError, false);
+        assert.equal(parseToolResult(cancel).data.cancelledCount, 0);
+
         // admin 客户端同会话继续可用
         const adminList = await adminClient.listTools();
-        assert.equal(adminList.tools.length, 24);
+        assert.equal(adminList.tools.length, 26);
         console.log(`      control sessionId=${controlTransport.sessionId.slice(0, 8)}… tools=${names.length}`);
     });
 
